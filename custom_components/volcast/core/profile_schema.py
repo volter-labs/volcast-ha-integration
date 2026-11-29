@@ -17,10 +17,14 @@ from .params import TOU_FIELDS, TOU_OPTIONAL_FIELDS, WRITE_PARAMS
 from .regex_safety import (IDENTIFY_PROBES, REGEX_HINTS, iter_regex_fields, regex_problem, safe_search,
                            text_problem)
 
+# Odczyty wyłącznie do limitów wykonawcy (`driver.limits`): nie są odczytem telemetrii ani źródłem
+# w mapie źródeł chmury (jej lista jest zamknięta po obu stronach), więc są poza `EXTRA_KEYS`.
+LIMIT_ONLY_KEYS = ("grid_charge_current_max_a",)
 # Odczyty pomiarowe, liczniki i limity — ta sama zamknięta lista co mapa źródeł chmury
-# (`core/control/readings.py`, jedno źródło) — plus odczyt nastaw do uzgadniania z falownikiem.
+# (`core/control/readings.py`, jedno źródło) — plus odczyt nastaw do uzgadniania z falownikiem
+# i odczyty tylko do limitów.
 READ_KEYS = frozenset({
-    *MEASURED_KEYS, *EXTRA_KEYS,
+    *MEASURED_KEYS, *EXTRA_KEYS, *LIMIT_ONLY_KEYS,
     "mode_value", "power_w", "soc_min", "soc_max", "export_limit_w", "export_limit_enabled",
     "charge_power_w", "discharge_power_w",
 })
@@ -29,13 +33,19 @@ READ_KEYS = frozenset({
 ENABLE_STATE_READ = "enable_state"
 # Flaga `verify: true` (rejestr z mapy producenta, niepotwierdzony na urządzeniu) — tylko przy
 # licznikach i limitach: te odczyty idą do chmury, nigdy do toru zapisu (nastawy, strażnicy, sprzedaż).
-VERIFY_KEYS = frozenset(EXTRA_KEYS)
+VERIFY_KEYS = frozenset((*EXTRA_KEYS, *LIMIT_ONLY_KEYS))
 # Opcjonalne wskazania limitów w `$.limits`: pole → dozwolony klucz `$.read`.
 LIMIT_REGISTERS = {"max_charge_register": ("bms_charge_current_max_a",),
                    "max_discharge_register": ("bms_discharge_current_max_a",),
+                   "grid_charge_register": ("grid_charge_current_max_a",),
                    "capacity_register": ("battery_capacity_kwh",)}
-# Prąd BMS × napięcie baterii — moc limitu wymaga odczytu napięcia.
-_LIMIT_NEEDS_VOLTAGE = ("max_charge_register", "max_discharge_register")
+# Prąd × napięcie baterii — moc limitu wymaga odczytu napięcia.
+_LIMIT_NEEDS_VOLTAGE = ("max_charge_register", "max_discharge_register", "grid_charge_register")
+# Opcjonalne napięcie nominalne baterii (V) w `$.limits`: przeliczenie prądu na moc bierze
+# min(nominalne, zmierzone), żeby nie zawyżyć mocy. Zakres = `BATTERY_VOLTAGE_RANGE_V` w `control/limits.py`
+# (osobna stała: import limitów tutaj zamknąłby cykl przez `guards` → `profile`).
+NOMINAL_VOLTAGE_FIELD = "battery_voltage_nominal_v"
+NOMINAL_VOLTAGE_RANGE_V = (40.0, 1000.0)
 INTENTS = ("charge_grid", "charge_pv", "discharge_forced", "sell", "self_consume", "standby")
 # Tylko te intencje wychodzą z rozstrzygania slotu z gwarantowaną mocą (silnik tryb+nastawa).
 POWERED_INTENTS = ("charge_grid", "sell", "discharge_forced")
@@ -794,7 +804,7 @@ def _work_mode(v: _V, raw: Any) -> None:
 
 
 def _limit_registers(v: _V, lim: dict, read: dict) -> None:
-    """`$.limits.<pole>_register` → klucz `$.read` właściwego rodzaju (prąd BMS, pojemność)."""
+    """`$.limits.<pole>_register` → klucz `$.read` właściwego rodzaju (prąd BMS, prąd z sieci, pojemność)."""
     for field, allowed in LIMIT_REGISTERS.items():
         if field not in lim:
             continue
@@ -805,7 +815,7 @@ def _limit_registers(v: _V, lim: dict, read: dict) -> None:
         elif key not in read:
             v.err(path, f"musi wskazywać $.read.{key}")
         elif field in _LIMIT_NEEDS_VOLTAGE and "battery_voltage_v" not in read:
-            v.err(path, "limit z prądu BMS wymaga $.read.battery_voltage_v")
+            v.err(path, "limit z prądu wymaga $.read.battery_voltage_v")
 
 
 def profile_warnings(raw: object) -> list[str]:
@@ -1061,9 +1071,15 @@ def validate_profile(raw: object, *, parse_tree: bool = False) -> list[str]:
         if v.num(wp.get("max_state_age_s"), "$.write_policy.max_state_age_s") and wp["max_state_age_s"] <= 0:
             v.err("$.write_policy.max_state_age_s", "oczekiwano liczby > 0")
 
-    lim = v.obj(top.get("limits"), "$.limits", ("battery_temp_c", "rated_power_register"), tuple(LIMIT_REGISTERS))
+    lim = v.obj(top.get("limits"), "$.limits", ("battery_temp_c", "rated_power_register"),
+                (*LIMIT_REGISTERS, NOMINAL_VOLTAGE_FIELD))
     if lim is not None:
         _limit_registers(v, lim, rd if isinstance(rd, dict) else {})
+        if NOMINAL_VOLTAGE_FIELD in lim:
+            path = f"$.limits.{NOMINAL_VOLTAGE_FIELD}"
+            lo, hi = NOMINAL_VOLTAGE_RANGE_V
+            if v.num(lim[NOMINAL_VOLTAGE_FIELD], path) and not lo <= lim[NOMINAL_VOLTAGE_FIELD] <= hi:
+                v.err(path, f"oczekiwano liczby {lo:g}–{hi:g}")
         t = v.obj(lim.get("battery_temp_c"), "$.limits.battery_temp_c", ("min", "max"))
         if t is not None and v.num(t.get("min"), "$.limits.battery_temp_c.min") \
                 and v.num(t.get("max"), "$.limits.battery_temp_c.max") and t["min"] >= t["max"]:

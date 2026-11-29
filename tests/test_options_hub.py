@@ -179,13 +179,13 @@ def test_form_prefills_the_saved_hub_target(monkeypatch):
 def test_yaml_snippet_is_valid_and_covers_the_profile_read_plan():
     doc = yaml.safe_load((ROOT / cf_mod.hub_template_path('deye-sg')).read_text("utf-8"))
     sensors = doc["sensors"]
-    assert {s["address"] for s in sensors} == set(required_addresses(DEYE)) and len(sensors) == 51
+    assert {s["address"] for s in sensors} == set(required_addresses(DEYE)) and len(sensors) == 60
     for s in sensors:
         assert s["unique_id"] == f"volcast_reg_{s['address']}"
         assert s["data_type"] == "uint16" and s["input_type"] == "holding"
         assert not {"scale", "offset", "precision", "swap"} & set(s)
         assert s["slave"] and s["scan_interval"] > 0
-    assert len({s["name"] for s in sensors}) == 51
+    assert len({s["name"] for s in sensors}) == 60
 
 
 def test_compact_ranges():
