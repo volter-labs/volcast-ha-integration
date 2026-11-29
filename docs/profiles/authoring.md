@@ -131,6 +131,7 @@ Counters and limits (optional; the same closed list as the cloud's reading-sourc
 | `bms_charge_current_max_a` | A | charge current the BMS currently allows |
 | `bms_discharge_current_max_a` | A | discharge current the BMS currently allows |
 | `battery_capacity_kwh` | kWh | battery capacity |
+| `grid_charge_current_max_a` | A | grid charging current setting (limit-only read, see `limits.grid_charge_register`) |
 
 The four energy counters go to the cloud in `extra.counters` of each reading (cloud telemetry contract for energy counters):
 only keys with a valid value (finite, `>= 0`, below 10 GWh), never `0` or `null` in place of a missing
@@ -222,6 +223,31 @@ Intents are chosen from `charge_grid`, `charge_pv`, `discharge_forced`, `sell`, 
   are left out, never sent as `0`: current outside 1-1000 A, battery voltage outside 40-1000 V, power
   outside 100 W to 30 kW, capacity outside 0.5-200 kWh (`core/control/limits.py`). Without these
   fields the readings are still sent as counters/sources, but no limit is derived from them.
+* Optional `limits.grid_charge_register` (`"grid_charge_current_max_a"`, needs `read.battery_voltage_v`):
+  the grid charging current gives `max_grid_charge_w` in `driver.limits`, with the same conversion as the
+  charge limit, never above `max_charge_w`, and left out when `max_charge_w` is unknown. The cloud ignores
+  this field until the planner uses it (unknown limit fields are skipped, the rest of the block is kept).
+  `grid_charge_current_max_a` is a limit-only read: it is not a telemetry reading and not a key of
+  `readings_source`. `verify: true` is allowed on it.
+* Optional `limits.battery_voltage_nominal_v` (40-1000 V, e.g. `51.2` for a low-voltage LFP battery) marks the
+  current reads as inverter SETTINGS (for example Deye 108/109/128), not a live BMS limit: the conversion uses
+  the nominal voltage alone (the measured voltage is above it while resting or charging and dips only briefly
+  under load, so it would either overstate the power or change it on every reading), there is no SoC band and no 24-hour peak (a lowered setting applies at once), and
+  a measured voltage above 1.5 x nominal (a battery of another class) sends no power limit and no register
+  capacity. Leave it out for a live BMS limit read at the instantaneous voltage (GoodWe ET). A capacity
+  register in Ah is converted with `scale` = nominal voltage / 1000 (Deye 102: `0.0512`).
+* Optional `limits.device_types` (non-empty list of codes from `identify.registers.device_type.expect`): the
+  optional limit reads (below) are polled only on a device whose identified code is in the list (Deye: the
+  low-voltage codes 5 and 1280); another or unknown code means no limit reads.
+* Optional reads: a key named only by `limits.*_register` whose registers lie OUTSIDE the main read blocks
+  (Deye 102, 108, 109, 128) is never part of the main read plan, so it never gates control, the probe or the
+  Modbus hub map check. It is read after the main blocks, one block per key, one try, at most every
+  5 minutes; the words are kept for up to an hour; a timeout or a dropped link ends the optional reads of
+  that cycle without touching the main reading, and a key that fails 3 times in a row is not polled again
+  until the connection restarts. On the hub transport a key without its `volcast_reg_<addr>` sensor is
+  simply not polled, and the `scan_interval` of optional sensors does not widen the staleness window of the
+  main readings. A timeout in the optional reads closes the channel; the reconnect that follows does not force
+  an identity recheck. A limit read inside a main block (GoodWe 37004/37005) stays in the main plan.
 * `capabilities`: eight booleans (`force_charge_from_grid`, `sell_from_battery`, `force_discharge`,
   `standby`, `set_power_w`, `limit_export`, `set_soc_floor`, `set_soc_ceiling`) that must reflect
   what can really be written: `set_power_w` <=> a power write, `set_soc_floor` <=> `soc_min`,

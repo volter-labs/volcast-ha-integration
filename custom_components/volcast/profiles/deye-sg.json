@@ -3,7 +3,7 @@
   "id": "deye-sg",
   "label": "Deye SUN-xK-SG (three-phase hybrid, low/high voltage battery)",
   "status": "draft",
-  "status_note": "Community register maps only; nothing verified on hardware. Three-phase register map (SG0xLP3/SG0xHP3 family) chosen to match the addresses cited in `sources`; single-phase units need a different read block. Battery voltage scale (0.01) is confirmed for the low-voltage variant only, the high-voltage variant may use 0.1 — unconfirmed. Live-test checklist addition: verify phase/voltage variant (device_type code) and the whole read block against the real unit before any register here is trusted. Not used for control until verified.",
+  "status_note": "Community register maps only; nothing verified on hardware. Three-phase register map (SG0xLP3/SG0xHP3 family) chosen to match the addresses cited in `sources`; single-phase units need a different read block. Battery voltage scale (0.01) is confirmed for the low-voltage variant only, the high-voltage variant may use 0.1 — unconfirmed. Live-test checklist addition: verify phase/voltage variant (device_type code) and the whole read block against the real unit before any register here is trusted. Not used for control until verified. Battery power limits and capacity (registers 102, 108, 109, 128) are optional reads that never gate control or the hub check; they are read only on the low-voltage device types (limits.device_types 5 and 1280, none on high-voltage units) and converted with the 51.2 V nominal voltage alone (stable, not following the measured voltage), and dropped when the measured voltage is above 1.5 x nominal. They are the inverter current SETTINGS: a lower BMS current limit is not read yet, so a setting above the BMS limit overstates the power.",
   "control_model": "time_window",
   "sources": [
     {"what": "register map (three-phase battery/PV/grid/load block)", "ref": "kellerza/sunsynk three_phase_lv.py and three_phase_common.py sensor definitions, unverified"},
@@ -12,7 +12,8 @@
     {"what": "time-of-use block 146-177 of the three-phase map (146 enable bit 0 + weekday bits 1-7, 148-153 start, 154-159 power, 166-171 SoC, 172-177 charge bits)", "ref": "kellerza/sunsynk src/sunsynk/definitions/three_phase_common.py and PROG_CHARGE_OPTIONS/PROG_MODE_OPTIONS in src/sunsynk/definitions/__init__.py (https://github.com/kellerza/sunsynk/blob/main/src/sunsynk/definitions/three_phase_common.py)"},
     {"what": "time-of-use register 0x0092 with weekday mask (0x00FF = whole week), program time/power/SOC/charging registers", "ref": "davidrapan/ha-solarman inverter_definitions/deye_p3.yaml (https://github.com/davidrapan/ha-solarman/blob/main/custom_components/solarman/inverter_definitions/deye_p3.yaml)"},
     {"what": "sell from battery: bit 5 of the program flag registers 172-177 (program SoC = discharge floor, program power 154-159 = discharge power cap; work mode and export limit untouched), observed on a live three-phase unit, firmware MAIN 2107-1184-1809", "ref": "live-unit test on a SUN-8K-SG05LP3: Sell set per program in the vendor app, registers 172-177 read back over Modbus (bit 5 = 32), discharge to the program SoC observed"},
-    {"what": "three-phase time-of-use windows at 146-177; register 146 is a bit mask (preserve the other bits when writing)", "ref": "MarkLabs Deye Modbus register list (https://marklabs.pl/en/deye-modbus-complete-register-list/)"}
+    {"what": "three-phase time-of-use windows at 146-177; register 146 is a bit mask (preserve the other bits when writing)", "ref": "MarkLabs Deye Modbus register list (https://marklabs.pl/en/deye-modbus-complete-register-list/)"},
+    {"what": "battery current settings 102 (capacity, Ah), 108 (max charging current, A), 109 (max discharging current, A), 128 (grid charging current, A) of the three-phase map; current x 51.2 V nominal gives the power limits, Ah x 51.2 V the capacity", "ref": "kellerza/sunsynk src/sunsynk/definitions/three_phase_common.py at ed7306a3d7 (NumberRWSensor 102, 108, 109, 128) and davidrapan/ha-solarman inverter_definitions/deye_p3.yaml at f546295cc8 (0x0066, 0x006C, 0x006D, 0x0080, citing Deye MODBUS RTU V105.1), unverified"}
   ],
   "unit_id": 1,
   "transports": ["solarman_v5", "modbus_tcp", "modbus_rtu"],
@@ -33,7 +34,11 @@
     "grid_power_w": {"addr": 625, "type": "i16"},
     "load_power_w": {"addr": 653, "type": "i16"},
     "pv_energy_total_kwh": {"addr": 534, "type": "u32", "scale": 0.1, "word_order": "lo_hi"},
-    "tou_enabled": {"addr": 146, "type": "u16"}
+    "tou_enabled": {"addr": 146, "type": "u16"},
+    "bms_charge_current_max_a": {"addr": 108, "type": "u16", "verify": true, "note": "Battery max charging current setting (A), register 108 (0x006C) in kellerza/sunsynk three_phase_common.py and davidrapan/ha-solarman deye_p3.yaml; read only, never written"},
+    "bms_discharge_current_max_a": {"addr": 109, "type": "u16", "verify": true, "note": "Battery max discharging current setting (A), register 109 (0x006D) in kellerza/sunsynk three_phase_common.py and davidrapan/ha-solarman deye_p3.yaml; read only, never written"},
+    "grid_charge_current_max_a": {"addr": 128, "type": "u16", "verify": true, "note": "Battery grid charging current setting (A), register 128 (0x0080) in kellerza/sunsynk three_phase_common.py and davidrapan/ha-solarman deye_p3.yaml; read only, never written"},
+    "battery_capacity_kwh": {"addr": 102, "type": "u16", "scale": 0.0512, "verify": true, "note": "Battery capacity setting (Ah), register 102 (0x0066) in kellerza/sunsynk three_phase_common.py and davidrapan/ha-solarman deye_p3.yaml; kWh = Ah x 51.2 V nominal (low-voltage battery, same value as limits.battery_voltage_nominal_v); read only, never written"}
   },
   "write": {
     "tou_program": {
@@ -60,7 +65,16 @@
   "write_policy": {"order": ["tou"], "min_interval_s": 300, "nvm": true,
                    "max_direction_changes_per_hour": 0, "max_state_age_s": 300,
                    "nvm_budget": {"window_h": 24, "per_key": 48, "total": 400}},
-  "limits": {"battery_temp_c": {"min": -10, "max": 55}, "rated_power_register": "rated_power_w"},
+  "limits": {
+    "battery_temp_c": {"min": -10, "max": 55},
+    "rated_power_register": "rated_power_w",
+    "max_charge_register": "bms_charge_current_max_a",
+    "max_discharge_register": "bms_discharge_current_max_a",
+    "grid_charge_register": "grid_charge_current_max_a",
+    "capacity_register": "battery_capacity_kwh",
+    "battery_voltage_nominal_v": 51.2,
+    "device_types": [5, 1280]
+  },
   "ha": {
     "integrations": [
       {

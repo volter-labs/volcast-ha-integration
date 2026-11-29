@@ -445,6 +445,7 @@ def test_device_type_expect_blank_value_fails(tmp_path, value):
     raw = json.loads((PROFILES_DIR / "deye-sg.json").read_text(encoding="utf-8"))
     raw["id"] = NEW_ID
     raw["identify"]["registers"]["device_type"]["expect"] = [5, value]
+    raw["limits"]["device_types"] = [5]                     # kody limitów muszą być z `expect`
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(AssertionError, match="device_type.expect"):
         pg.assert_identify_not_overbroad(load_profile(path))

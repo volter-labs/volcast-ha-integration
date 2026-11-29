@@ -20,6 +20,12 @@ scala klucze przez dziury (do 16 słów). Dlatego „wymagane” to słowa BLOK�
 bloku. `blocks` mówi per blok, których słów brakuje; `mapped_ranges` to bloki w pełni czytelne.
 Bloki spoza obsługi transportu (rejestry input `fc: 4`, własny `unit_id`) są zgłaszane jako nieobsługiwane.
 
+Odczyty opcjonalne (`blocks.optional_plan`: rejestry tylko dla limitów chmury, np. Deye 102/108/109/128) nie
+są „wymagane” i nie wpływają na `ok`: klucz bez czujnika (albo z czujnikiem nieobsługiwanym) trafia do
+`optional_missing` — połączenie go nie odpytuje, limit po prostu nie powstaje. Czujnik nieobsługiwany pod
+adresem opcjonalnym nie trafia do `unsupported` (nie blokuje sterowania), a `scan_interval` czujników
+opcjonalnych nie wchodzi do `max_scan_s` (okno świeżości obrazu liczą tylko czujniki planu głównego).
+
 Prywatność: `telemetry()` zawiera wyłącznie adresy i przyczyny (stałe z `ha_modbus`) oraz liczniki — nigdy
 entity_id ani nazwę huba. Pełny raport (`UnsupportedEntry.entity_id`, `unregistered_sensors`) jest dla UI
 kreatora (lokalnie).
@@ -30,7 +36,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from ..modbus.blocks import block_fc, block_unit, read_plan
+from ..modbus.blocks import block_fc, block_unit, optional_plan, read_plan
 from ..registers import FC_HOLDING
 from .ha_modbus import CHECK_FAILED, MODBUS_DOMAIN, bus_sensor_problem, modbus_scan_s, modbus_sensor_problem
 
@@ -76,6 +82,7 @@ class MapReport:
     invalid_entries: int = 0                    # wpisy jawnej mapy odrzucone (zły adres/encja)
     registry_available: bool = True
     max_scan_s: float | None = None             # najdłuższe odpytywanie czujników mapy (przy `device`)
+    optional_missing: tuple[str, ...] = ()      # klucze odczytów opcjonalnych bez użytecznego czujnika
 
     @property
     def ok(self) -> bool:
@@ -224,6 +231,8 @@ def build_register_map(hass, profile, *, explicit: Mapping[Any, Any] | None = No
     registers = {a: e for a, e in registers.items() if a not in set(shared)}
     duplicates = tuple(sorted(set(duplicates) | set(shared)))
     required = sorted(required_addresses(profile))
+    optional = optional_plan(profile)
+    optional_addrs = {a for _k, b in optional for a in range(b[0], b[0] + b[1])} - set(required)
     bad: list[UnsupportedEntry] = []
     scan_all: list[float | None] = []
     for addr in sorted(registers):
@@ -241,9 +250,15 @@ def build_register_map(hass, profile, *, explicit: Mapping[Any, Any] | None = No
                 why = f"{CHECK_FAILED}: {type(err).__name__}"
         if why is not None:
             bad.append(UnsupportedEntry(addr, registers[addr], why))
-        else:
+        elif addr not in optional_addrs:
+            # czujniki opcjonalne (nastawy, rzadkie odpytywanie) nie poszerzają okna świeżości obrazu
             scan_all.extend(scans)
     bad_addrs = {u.addr for u in bad}
+    optional_missing = tuple(sorted({
+        k for k, b in optional
+        if block_fc(b) != FC_HOLDING or block_unit(b) is not None
+        or any(a not in registers or a in bad_addrs for a in range(b[0], b[0] + b[1]))}))
+    bad = [u for u in bad if u.addr not in optional_addrs]
     blocks = []
     for start, n, fc, unit in _plan(profile):
         cause = (UNSUPPORTED_INPUT_REGISTERS if fc != FC_HOLDING
@@ -263,4 +278,5 @@ def build_register_map(hass, profile, *, explicit: Mapping[Any, Any] | None = No
         invalid_entries=invalid,
         registry_available=available,
         max_scan_s=(None if not scan_all or None in scan_all else max(scan_all)),
+        optional_missing=optional_missing,
     )

@@ -847,3 +847,115 @@ async def test_service_write_evidence_survives_a_static_conflict(make_hass, issu
         assert rt_mod.lan_client_seen(h.conn) == "modbus_service_write"   # dowód dla serwera nie ginie
     finally:
         await h.close()
+
+
+# ── odczyty opcjonalne (limity chmury, Deye 102/108/109/128) ─────────────────
+
+_OPTIONAL_REGS = (102, 108, 109, 128)
+_LIMIT_KEYS = ("bms_charge_current_max_a", "bms_discharge_current_max_a", "grid_charge_current_max_a",
+               "battery_capacity_kwh")
+
+
+def _beta18_words() -> dict[int, int]:
+    """Bank z czujnikami szablonu YAML sprzed limitów (51 rejestrów): bez 102–109 i 128."""
+    return {a: w for a, w in hub_words().items() if not (102 <= a <= 109 or a == 128)}
+
+
+def _hub_limits(h) -> dict:
+    from custom_components.volcast.core.control.limits import register_limits
+    return register_limits({"rated_power_w": 8000, "source": "registers"}, h.profile.raw["limits"],
+                           h.conn.reading.values) or {}
+
+
+@pytest.mark.asyncio
+async def test_beta18_yaml_without_limit_sensors_keeps_control_and_sends_no_limits(make_hass, issues):
+    h = await HubHarness(make_hass, words=_beta18_words()).start(raw=TOU_RAW)
+    try:
+        assert len(h.hub.entities) == 51
+        assert h.conn.refused() is None and h.conn.identity == "confirmed" and h.conn.map_report.ok
+        assert set(h.conn.map_report.optional_missing) == set(_LIMIT_KEYS)
+        assert not set(_OPTIONAL_REGS) & set(h.conn.map_report.missing)
+        await h.ex.async_tick()
+        assert h.ex.last_decision.status == "write" and h.ex.owned           # sterowanie działa
+        assert all(h.conn.reading.values.get(k) is None for k in _LIMIT_KEYS)
+        assert not {"max_charge_w", "max_discharge_w", "max_grid_charge_w", "battery_capacity_kwh"} & set(
+            _hub_limits(h))
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_four_limit_sensors_add_the_limits(make_hass, issues):
+    words = {**_beta18_words(), 102: 300, 108: 150, 109: 150, 128: 90}
+    h = await HubHarness(make_hass, words=words).start(raw=TOU_RAW)
+    try:
+        assert len(h.hub.entities) == 55 and h.conn.map_report.ok and h.conn.map_report.optional_missing == ()
+        await h.cycle()
+        lim = _hub_limits(h)
+        assert (lim["max_charge_w"], lim["max_discharge_w"], lim["max_grid_charge_w"]) == (7600, 7600, 4600)
+        assert lim["battery_capacity_kwh"] == 15.36
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_limit_sensor_never_stops_control(make_hass, issues):
+    words = {**_beta18_words(), 102: 300, 108: 150, 109: 150, 128: 90}
+    h = HubHarness(make_hass, words=words)
+    h.hub.hass.states.set(h.hub.entities[108], "unavailable", h.hub.utcnow())
+    h.hub.refresh = lambda addr, _orig=h.hub.refresh: None if addr == 108 else _orig(addr)
+    await h.start(raw=TOU_RAW)
+    try:
+        assert h.conn.refused() is None and h.conn.identity == "confirmed"
+        await h.ex.async_tick()
+        assert h.ex.last_decision.status == "write"
+        lim = _hub_limits(h)
+        assert "max_charge_w" not in lim and lim["max_discharge_w"] == 7600
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_unsupported_entity_at_an_optional_address_never_stops_control(make_hass, issues):
+    words = {**_beta18_words(), 102: 300, 108: 150, 109: 150, 128: 90}
+    h = HubHarness(make_hass, words=words)
+    h.hub.sensor(102)._device_address = 2                     # czujnik 102 czyta z innego urządzenia
+    await h.start(raw=TOU_RAW)
+    try:
+        report = h.conn.map_report
+        assert report.ok and report.optional_missing == ("battery_capacity_kwh",)
+        assert 102 not in {u.addr for u in report.unsupported}
+        assert "battery_capacity_kwh" in h.conn.client.unreadable
+        await h.ex.async_tick()
+        assert h.ex.last_decision.status == "write"
+        lim = _hub_limits(h)
+        assert "battery_capacity_kwh" not in lim and lim["max_charge_w"] == 7600
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_optional_sensors_do_not_widen_the_staleness_window(make_hass, issues):
+    words = {**_beta18_words(), 102: 300, 108: 150, 109: 150, 128: 90}
+    h = HubHarness(make_hass, words=words)
+    for a in _OPTIONAL_REGS:
+        h.hub.sensor(a)._scan_interval = 300                  # rada z szablonu YAML dla nastaw
+    await h.start(raw=TOU_RAW)
+    try:
+        assert h.conn.map_report.max_scan_s == 30
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_old_optional_sensor_states_do_not_age_the_reading(make_hass, issues):
+    words = {**_beta18_words(), 102: 300, 108: 150, 109: 150, 128: 90}
+    h = await HubHarness(make_hass, words=words).start(raw=TOU_RAW)
+    try:
+        main = [a for a in h.hub.entities if a not in _OPTIONAL_REGS]
+        h.clock.advance(1000.0)
+        before = h.clock.now
+        await h.cycle(0.0, scan=main)                          # nastawy nieodświeżone od 1000 s
+        assert h.conn.reading is not None and h.conn.reading.at_mono >= before
+    finally:
+        await h.close()
