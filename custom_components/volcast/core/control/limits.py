@@ -23,10 +23,11 @@ chmura bierze wtedy moc z konfiguracji. Za niski limit szkodzi planowi bardziej 
 tnie moc znamionowa i sam BMS), więc wartości z dławionej próbki nie wysyłamy nigdy.
 
 Napięcie nominalne (`$.limits.battery_voltage_nominal_v`, np. 51,2 V baterii LV LFP) oznacza, że prądy są
-NASTAWAMI falownika (np. Deye 108/109/128), nie chwilowym limitem BMS: przeliczenie bierze min(nominalne,
-zmierzone) — napięcie spoczynkowe i przy ładowaniu jest wyżej od nominalnego, więc samo zmierzone zawyżyłoby
-moc; zmierzone nieprawdopodobne albo brak odczytu = samo nominalne; zmierzone powyżej
-`HV_VOLTAGE_FACTOR` × nominalne (bateria innej klasy niż profil, np. HV) = brak limitu. Nastawa nie zależy od
+NASTAWAMI falownika (np. Deye 108/109/128), nie chwilowym limitem BMS: przeliczenie bierze samo napięcie
+nominalne — napięcie spoczynkowe i przy ładowaniu jest wyżej od nominalnego (zmierzone zawyżyłoby moc),
+a spadek pod obciążeniem jest chwilowy (limit zmieniałby się co odczyt, chmura zapisuje każdą zmianę).
+Zmierzone służy tylko do rozpoznania baterii innej klasy: powyżej `HV_VOLTAGE_FACTOR` × nominalne (np. HV)
+= brak limitu. Nastawa nie zależy od
 SoC, więc bez pasma SoC i bez szczytu z doby (obniżona nastawa obowiązuje od razu). Bez pola — jak dotąd,
 samo zmierzone, z pasmem i szczytem (np. GoodWe: limit BMS przy napięciu chwilowym).
 
@@ -95,20 +96,21 @@ def _ok(v, lo: float, hi: float) -> bool:
 
 
 def _voltage(measured_v, nominal_v) -> float | None:
-    """Napięcie przeliczenia: min(nominalne, zmierzone); jedno z nich, gdy drugie nieprawdopodobne.
-    Zmierzone powyżej `HV_VOLTAGE_FACTOR` × nominalne — None (bateria innej klasy niż profil)."""
+    """Napięcie przeliczenia: nominalne, gdy sensowne (zmierzone powyżej `HV_VOLTAGE_FACTOR` × nominalne —
+    None, bateria innej klasy niż profil); bez nominalnego — zmierzone."""
     measured = float(measured_v) if _ok(measured_v, *BATTERY_VOLTAGE_RANGE_V) else None
     nominal = float(nominal_v) if _ok(nominal_v, *BATTERY_VOLTAGE_RANGE_V) else None
-    if measured is not None and nominal is not None and measured > HV_VOLTAGE_FACTOR * nominal:
+    if nominal is None:
+        return measured
+    if measured is not None and measured > HV_VOLTAGE_FACTOR * nominal:
         return None
-    known = [v for v in (measured, nominal) if v is not None]
-    return min(known) if known else None
+    return nominal
 
 
 def bms_power_w(current_a, voltage_v, rated_power_w=None, *, nominal_v=None) -> float | None:
-    """Moc limitu z prądu × napięcie baterii (z `nominal_v` — min z nominalnym); przycięta do mocy
-    znamionowej (gdy sensowna), w dół do `BMS_POWER_STEP_W`. None = odczyt nieprawdopodobny albo moc
-    poza zakresem limitu."""
+    """Moc limitu z prądu × napięcie baterii (z `nominal_v` — nominalne, zmierzone tylko do strażnika klasy);
+    przycięta do mocy znamionowej (gdy sensowna), w dół do `BMS_POWER_STEP_W`. None = odczyt
+    nieprawdopodobny albo moc poza zakresem limitu."""
     volts = _voltage(voltage_v, nominal_v)
     if not _ok(current_a, *BMS_CURRENT_RANGE_A) or volts is None:
         return None
@@ -173,7 +175,7 @@ def register_limits(base: Mapping | None, limits_spec: Mapping, values: Mapping,
     """Limity z rejestrów profilu dołożone do limitów bazowych (`direct_limits`: moc znamionowa,
     pojemność z opcji, źródło). Profil wskazuje klucze w `$.limits.max_charge_register`,
     `max_discharge_register`, `grid_charge_register`, `capacity_register`; bez wskazania pola nie liczymy.
-    `battery_voltage_nominal_v` — napięcie nominalne (min ze zmierzonym, patrz docstring modułu).
+    `battery_voltage_nominal_v` — napięcie nominalne nastaw (patrz docstring modułu).
     Pojemność wpisana przez właściciela wygrywa z rejestrem; przy nastawach pojemność z rejestru odpada razem
     z mocą, gdy napięcie nie pasuje do klasy baterii. Próbka mocy (poza nastawami) tylko w paśmie SoC bez dławienia
     BMS (patrz `CHARGE_SAMPLE_SOC_MAX`, `DISCHARGE_SAMPLE_SOC_MIN`); bez próbki w paśmie pola nie ma. `peaks`

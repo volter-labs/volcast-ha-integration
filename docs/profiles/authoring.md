@@ -231,8 +231,8 @@ Intents are chosen from `charge_grid`, `charge_pv`, `discharge_forced`, `sell`, 
   `readings_source`. `verify: true` is allowed on it.
 * Optional `limits.battery_voltage_nominal_v` (40-1000 V, e.g. `51.2` for a low-voltage LFP battery) marks the
   current reads as inverter SETTINGS (for example Deye 108/109/128), not a live BMS limit: the conversion uses
-  the lower of the nominal and the measured battery voltage (the nominal alone when the measured one is
-  missing or implausible), there is no SoC band and no 24-hour peak (a lowered setting applies at once), and
+  the nominal voltage alone (the measured voltage is above it while resting or charging and dips only briefly
+  under load, so it would either overstate the power or change it on every reading), there is no SoC band and no 24-hour peak (a lowered setting applies at once), and
   a measured voltage above 1.5 x nominal (a battery of another class) sends no power limit and no register
   capacity. Leave it out for a live BMS limit read at the instantaneous voltage (GoodWe ET). A capacity
   register in Ah is converted with `scale` = nominal voltage / 1000 (Deye 102: `0.0512`).
@@ -245,7 +245,9 @@ Intents are chosen from `charge_grid`, `charge_pv`, `discharge_forced`, `sell`, 
   5 minutes; the words are kept for up to an hour; a timeout or a dropped link ends the optional reads of
   that cycle without touching the main reading, and a key that fails 3 times in a row is not polled again
   until the connection restarts. On the hub transport a key without its `volcast_reg_<addr>` sensor is
-  simply not polled. A limit read inside a main block (GoodWe 37004/37005) stays in the main plan.
+  simply not polled, and the `scan_interval` of optional sensors does not widen the staleness window of the
+  main readings. A timeout in the optional reads closes the channel; the reconnect that follows does not force
+  an identity recheck. A limit read inside a main block (GoodWe 37004/37005) stays in the main plan.
 * `capabilities`: eight booleans (`force_charge_from_grid`, `sell_from_battery`, `force_discharge`,
   `standby`, `set_power_w`, `limit_export`, `set_soc_floor`, `set_soc_ceiling`) that must reflect
   what can really be written: `set_power_w` <=> a power write, `set_soc_floor` <=> `soc_min`,

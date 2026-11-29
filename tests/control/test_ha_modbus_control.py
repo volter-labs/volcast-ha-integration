@@ -913,3 +913,49 @@ async def test_unavailable_limit_sensor_never_stops_control(make_hass, issues):
         assert "max_charge_w" not in lim and lim["max_discharge_w"] == 7600
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_unsupported_entity_at_an_optional_address_never_stops_control(make_hass, issues):
+    words = {**_beta18_words(), 102: 300, 108: 150, 109: 150, 128: 90}
+    h = HubHarness(make_hass, words=words)
+    h.hub.sensor(102)._device_address = 2                     # czujnik 102 czyta z innego urządzenia
+    await h.start(raw=TOU_RAW)
+    try:
+        report = h.conn.map_report
+        assert report.ok and report.optional_missing == ("battery_capacity_kwh",)
+        assert 102 not in {u.addr for u in report.unsupported}
+        assert "battery_capacity_kwh" in h.conn.client.unreadable
+        await h.ex.async_tick()
+        assert h.ex.last_decision.status == "write"
+        lim = _hub_limits(h)
+        assert "battery_capacity_kwh" not in lim and lim["max_charge_w"] == 7600
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_optional_sensors_do_not_widen_the_staleness_window(make_hass, issues):
+    words = {**_beta18_words(), 102: 300, 108: 150, 109: 150, 128: 90}
+    h = HubHarness(make_hass, words=words)
+    for a in _OPTIONAL_REGS:
+        h.hub.sensor(a)._scan_interval = 300                  # rada z szablonu YAML dla nastaw
+    await h.start(raw=TOU_RAW)
+    try:
+        assert h.conn.map_report.max_scan_s == 30
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_old_optional_sensor_states_do_not_age_the_reading(make_hass, issues):
+    words = {**_beta18_words(), 102: 300, 108: 150, 109: 150, 128: 90}
+    h = await HubHarness(make_hass, words=words).start(raw=TOU_RAW)
+    try:
+        main = [a for a in h.hub.entities if a not in _OPTIONAL_REGS]
+        h.clock.advance(1000.0)
+        before = h.clock.now
+        await h.cycle(0.0, scan=main)                          # nastawy nieodświeżone od 1000 s
+        assert h.conn.reading is not None and h.conn.reading.at_mono >= before
+    finally:
+        await h.close()

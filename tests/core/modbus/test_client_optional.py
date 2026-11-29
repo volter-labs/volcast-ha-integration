@@ -157,3 +157,28 @@ async def test_unreadable_optional_keys_are_not_polled():
     r = await client.read_state()
     assert [a for a, _t in link.optional_reads()] == [108, 109]
     assert r.values["battery_capacity_kwh"] is None and r.values["bms_charge_current_max_a"] == 150
+
+
+@pytest.mark.asyncio
+async def test_timeout_counts_a_failure_for_every_key_of_the_phase():
+    clock = _Clock()
+    link = _Link(clock, faults={102: "timeout"})
+    client = _client(link, clock)
+    for _ in range(client_mod.OPTIONAL_MAX_FAILURES):
+        await client.read_state()
+        clock.now += client_mod.OPTIONAL_POLL_S
+    assert client.optional_off == set(LIMIT_KEYS)                 # cały martwy zakres po 3 fazach
+    assert client.optional_resets == client_mod.OPTIONAL_MAX_FAILURES
+    link.log.clear()
+    await client.read_state()
+    assert link.optional_reads() == []
+
+
+@pytest.mark.asyncio
+async def test_no_optional_reads_after_an_aborted_cycle():
+    clock = _Clock()
+    main = read_plan(DEYE)
+    link = _Link(clock, faults={main[-1][0]: "silent"})
+    client = _client(link, clock)
+    await client.read_state()
+    assert link.optional_reads() == [] and client.optional_resets == 0

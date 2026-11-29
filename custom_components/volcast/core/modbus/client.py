@@ -32,7 +32,8 @@
   fazę opcjonalną (bez wpływu na odczyt cyklu), nie częściej niż co `OPTIONAL_POLL_S`. Słowa trzymamy do
   `OPTIONAL_MAX_AGE_S` i dokładamy do obrazu każdego cyklu (nastawy zmieniają się rzadko; bez tego limit
   znikałby i wracał co cykl). Klucz z `OPTIONAL_MAX_FAILURES` nieudanymi odczytami z rzędu nie jest już
-  odpytywany do końca sesji klienta. Profil z `limits.device_types` odpytuje je tylko na urządzeniu o kodzie
+  odpytywany do końca sesji klienta (cisza albo zerwanie liczy porażkę wszystkim kluczom fazy). Ponowne
+  połączenie po przekroczeniu czasu w fazie opcjonalnej (`optional_resets`) nie wymusza sprawdzenia tożsamości. Profil z `limits.device_types` odpytuje je tylko na urządzeniu o kodzie
   `device_type` z tej listy (kod z odczytu tożsamości albo z jednego odczytu w fazie opcjonalnej) — np. Deye
   HV nie dostaje limitów przeliczonych napięciem baterii LV. Łącze bez korelacji odpowiedzi — bez fazy
   opcjonalnej. Wiek obrazu (`image_at_mono`) liczą tylko bloki planu głównego.
@@ -107,6 +108,9 @@ class RegisterClient:
         self._opt_fail: dict[str, int] = {}
         self.optional_off: set[str] = set()
         self._opt_next: float | None = None
+        # przekroczenia czasu w fazie opcjonalnej (każde zamyka kanał — połączenie liczy wynikłe ponowne
+        # połączenie jako oczekiwane, nie jako zdarzenie łącza wymagające sprawdzenia tożsamości)
+        self.optional_resets = 0
         # kod `device_type` urządzenia (z odczytu tożsamości albo fazy opcjonalnej); None = nieznany
         self.device_type: int | None = None
 
@@ -260,7 +264,9 @@ class RegisterClient:
             block = make_block(int(spec["addr"]), 1, spec.get("fc", 3), spec.get("unit_id"))
             try:
                 words = await self.read_block(*block, tries=1)
-            except TransportError:
+            except TransportError as err:
+                if isinstance(err, RequestTimeout):
+                    self.optional_resets += 1
                 return False
             self._note_device_type(RegisterImage.from_blocks({block_key(block): list(words)}))
         return self.device_type in types
@@ -274,27 +280,33 @@ class RegisterClient:
         if not plan or (self._opt_next is not None and now < self._opt_next):
             return
         self._opt_next = now + OPTIONAL_POLL_S
-        ages, self._cycle_ages = self._cycle_ages, None        # wiek obrazu: tylko plan główny
-        try:
-            if not await self._optional_allowed():
-                return
-            for key, block in plan:
-                try:
-                    words = await self.read_block(*block, tries=1)
-                except TransportError as err:
-                    frames.append(_frame(block, False))
-                    self._opt_fail[key] = self._opt_fail.get(key, 0) + 1
-                    if self._opt_fail[key] >= OPTIONAL_MAX_FAILURES:
-                        self.optional_off.add(key)
-                        self._opt_words.pop(key, None)
-                    if isinstance(err, (RequestTimeout, LinkDown)):
-                        break
+        # `read_block`, nie `_timed_read`: poza limitem czasu cyklu i poza wiekiem obrazu (tylko plan główny)
+        if not await self._optional_allowed():
+            return
+        for i, (key, block) in enumerate(plan):
+            try:
+                words = await self.read_block(*block, tries=1)
+            except TransportError as err:
+                frames.append(_frame(block, False))
+                if not isinstance(err, (RequestTimeout, LinkDown)):
+                    self._optional_failed(key)
                     continue
-                frames.append(_frame(block, True))
-                self._opt_fail[key] = 0
-                self._opt_words[key] = (tuple(block), list(words), self._clock())
-        finally:
-            self._cycle_ages = ages
+                if isinstance(err, RequestTimeout):
+                    self.optional_resets += 1      # transport zamknął kanał: ponowne połączenie to nasz skutek
+                # cisza albo zerwanie: koniec fazy, porażka każdego klucza z tej fazy (martwy zakres nastaw
+                # wyłącza się po OPTIONAL_MAX_FAILURES fazach, nie po tylu na każdy rejestr)
+                for rest, _b in plan[i:]:
+                    self._optional_failed(rest)
+                break
+            frames.append(_frame(block, True))
+            self._opt_fail[key] = 0
+            self._opt_words[key] = (tuple(block), list(words), self._clock())
+
+    def _optional_failed(self, key: str) -> None:
+        self._opt_fail[key] = self._opt_fail.get(key, 0) + 1
+        if self._opt_fail[key] >= OPTIONAL_MAX_FAILURES:
+            self.optional_off.add(key)
+            self._opt_words.pop(key, None)
 
     def _merge_optional(self, blocks: dict) -> None:
         """Świeże słowa odczytów opcjonalnych do obrazu cyklu; starsze niż `OPTIONAL_MAX_AGE_S` odpadają."""

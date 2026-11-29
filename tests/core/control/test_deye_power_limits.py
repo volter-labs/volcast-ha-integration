@@ -65,10 +65,12 @@ def test_deye_limits_for_the_reference_installation():
                    "max_grid_charge_w": 4600, "battery_capacity_kwh": 15.36, "source": "registers"}
 
 
-def test_measured_voltage_below_nominal_lowers_the_power():
-    v = read_values(DEYE.raw["read"], _image({587: 5000}))            # 50,00 V pod obciążeniem
+@pytest.mark.parametrize("raw_v", [4800, 5000, 5110, 5120, 5300, 5800])
+def test_settings_use_the_nominal_voltage_whatever_the_measured_one(raw_v):
+    # stabilnie: spadek pod obciążeniem ani napięcie ładowania nie zmieniają limitu co odczyt
+    v = read_values(DEYE.raw["read"], _image({587: raw_v}))
     lim = register_limits({"rated_power_w": 8000, "source": "registers"}, DEYE.raw["limits"], v)
-    assert (lim["max_charge_w"], lim["max_discharge_w"], lim["max_grid_charge_w"]) == (7500, 7500, 4500)
+    assert (lim["max_charge_w"], lim["max_discharge_w"], lim["max_grid_charge_w"]) == (7600, 7600, 4600)
 
 
 def test_nominal_voltage_alone_when_the_measured_one_is_missing():
@@ -144,8 +146,8 @@ def test_implausible_currents_send_no_power_fields(words):
 
 
 def test_bms_power_with_nominal_voltage():
-    assert bms_power_w(150, 53.0, 8000.0, nominal_v=51.2) == 7600.0       # min(53,0; 51,2)
-    assert bms_power_w(150, 50.0, 8000.0, nominal_v=51.2) == 7500.0       # min(50,0; 51,2)
+    assert bms_power_w(150, 53.0, 8000.0, nominal_v=51.2) == 7600.0       # nominalne, nie zmierzone
+    assert bms_power_w(150, 50.0, 8000.0, nominal_v=51.2) == 7600.0       # spadek pod obciążeniem — bez zmiany
     assert bms_power_w(150, None, 8000.0, nominal_v=51.2) == 7600.0       # sam nominał
     assert bms_power_w(150, 39.0, 8000.0, nominal_v=51.2) == 7600.0       # zmierzone nieprawdopodobne
     assert bms_power_w(150, 53.0, 8000.0) == 7900.0                       # bez nominału — jak dotąd

@@ -23,7 +23,8 @@ Bloki spoza obsługi transportu (rejestry input `fc: 4`, własny `unit_id`) są 
 Odczyty opcjonalne (`blocks.optional_plan`: rejestry tylko dla limitów chmury, np. Deye 102/108/109/128) nie
 są „wymagane” i nie wpływają na `ok`: klucz bez czujnika (albo z czujnikiem nieobsługiwanym) trafia do
 `optional_missing` — połączenie go nie odpytuje, limit po prostu nie powstaje. Czujnik nieobsługiwany pod
-adresem opcjonalnym nie trafia do `unsupported` (nie blokuje sterowania).
+adresem opcjonalnym nie trafia do `unsupported` (nie blokuje sterowania), a `scan_interval` czujników
+opcjonalnych nie wchodzi do `max_scan_s` (okno świeżości obrazu liczą tylko czujniki planu głównego).
 
 Prywatność: `telemetry()` zawiera wyłącznie adresy i przyczyny (stałe z `ha_modbus`) oraz liczniki — nigdy
 entity_id ani nazwę huba. Pełny raport (`UnsupportedEntry.entity_id`, `unregistered_sensors`) jest dla UI
@@ -230,6 +231,8 @@ def build_register_map(hass, profile, *, explicit: Mapping[Any, Any] | None = No
     registers = {a: e for a, e in registers.items() if a not in set(shared)}
     duplicates = tuple(sorted(set(duplicates) | set(shared)))
     required = sorted(required_addresses(profile))
+    optional = optional_plan(profile)
+    optional_addrs = {a for _k, b in optional for a in range(b[0], b[0] + b[1])} - set(required)
     bad: list[UnsupportedEntry] = []
     scan_all: list[float | None] = []
     for addr in sorted(registers):
@@ -247,10 +250,9 @@ def build_register_map(hass, profile, *, explicit: Mapping[Any, Any] | None = No
                 why = f"{CHECK_FAILED}: {type(err).__name__}"
         if why is not None:
             bad.append(UnsupportedEntry(addr, registers[addr], why))
-        else:
+        elif addr not in optional_addrs:
+            # czujniki opcjonalne (nastawy, rzadkie odpytywanie) nie poszerzają okna świeżości obrazu
             scan_all.extend(scans)
-    optional = optional_plan(profile)
-    optional_addrs = {a for _k, b in optional for a in range(b[0], b[0] + b[1])} - set(required)
     bad_addrs = {u.addr for u in bad}
     optional_missing = tuple(sorted({
         k for k, b in optional
