@@ -12,11 +12,18 @@ rozkładają obie postacie.
 Rejestr z własnym adresem urządzenia (`unit_id` w specyfikacji odczytu albo zapisu) jest czytany z tego
 adresu: bloki planuje się per (funkcja, adres urządzenia) i nigdy nie scala z blokami adresu połączenia.
 Taki blok ma postać `(adres, liczba, funkcja, urządzenie)`; profile bez `unit_id` — bez zmian.
+
+Odczyty opcjonalne (`optional_keys`): klucze wskazane wyłącznie przez `$.limits.*_register` (prąd, pojemność —
+dane tylko dla chmury), których słowa NIE leżą w blokach planu głównego. Nie wchodzą do `read_plan` (więc nie
+blokują sterowania, sondy ani mapy huba); `optional_plan` daje je osobno, blok per klucz (bez scalania przez
+dziury — na hubie wystarczy czujnik samego rejestru). Odczyt limitu leżący w bloku planu głównego (np. GoodWe
+37004/37005 w bloku baterii) zostaje w planie głównym jak dotąd.
 """
 from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from ..profile_schema import LIMIT_REGISTERS
 from ..registers import FC_HOLDING, FC_INPUT
 
 Block = tuple[int, ...]
@@ -155,15 +162,44 @@ def _key_runs(profile, fc: int = FC_HOLDING, unit: int | None = None, **kw) -> l
     return [(start, n) for _, start, n, f, u in _named_runs(profile, **kw) if f == fc and u == unit]
 
 
+def _limit_keys(profile) -> frozenset[str]:
+    lim = profile.raw.get("limits") or {}
+    return frozenset(lim[f] for f in LIMIT_REGISTERS if isinstance(lim.get(f), str))
+
+
+def optional_keys(profile) -> frozenset[str]:
+    """Klucze odczytów tylko dla limitów, których słowa leżą poza blokami planu głównego."""
+    named = _limit_keys(profile)
+    if not named:
+        return frozenset()
+    runs = _named_runs(profile)
+    covered = {(block_fc(b), block_unit(b), a) for b in _plan_from_runs(profile, runs, named)
+               for a in range(b[0], b[0] + b[1])}
+    return frozenset(k for k, start, n, f, u in runs if k in named
+                     and any((f, u, a) not in covered for a in range(start, start + n)))
+
+
+def optional_plan(profile, *, exclude: Iterable[str] = ()) -> list[tuple[str, Block]]:
+    """(klucz, blok) odczytów opcjonalnych — blok per ciągły zakres klucza, bez scalania z innymi."""
+    skip = set(exclude)
+    keys = optional_keys(profile) - skip
+    return [(k, make_block(start, n, f, u)) for k, start, n, f, u in sorted(_named_runs(profile))
+            if k in keys]
+
+
 def read_plan(profile, *, include_write_keys: bool = True, include_tou: bool = True,
               include_identify: bool = False, exclude: Iterable[str] = ()) -> list[Block]:
     """Bloki odczytu: najpierw holding, potem input. `exclude` — klucze pomijane (np. rejestry
     bez odczytu: odpowiedź niepoprawnej długości przy każdym odpytaniu to strata czasu łącza
     i fałszywe obce ramki); `tou` pomija wszystkie pola programów i włącznik. Słowo potrzebne
-    innemu kluczowi zostaje."""
-    skip = set(exclude)
+    innemu kluczowi zostaje. Odczyty opcjonalne (`optional_keys`) nigdy nie wchodzą do planu."""
+    skip = set(exclude) | optional_keys(profile)
     runs = _named_runs(profile, include_write_keys=include_write_keys, include_tou=include_tou,
                        include_identify=include_identify)
+    return _plan_from_runs(profile, runs, skip)
+
+
+def _plan_from_runs(profile, runs, skip) -> list[Block]:
     # adres połączenia najpierw (holding, input — kolejność sprzed adresów per rejestr), potem adresy własne
     units = sorted({u for *_, u in runs if u is not None})
     out: list[Block] = []

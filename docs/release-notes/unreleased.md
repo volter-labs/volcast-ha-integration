@@ -9,6 +9,10 @@
 - Before any control is enabled, the integration runs a read-only check of the hub and the sensors. Nothing is written to the inverter during the check. Problems found are listed in the hub step of the options.
 - Known limitation in this beta: the problems list in the hub step is shown in English only.
 
+### Deye battery power limits
+
+- Deye SG LV three-phase inverters (direct connection and Modbus hub): the integration now reads the battery capacity and the maximum charge, discharge and grid charge current settings (registers 102, 108, 109 and 128, read only) and reports the battery capacity and power limits to Volcast, so the plan no longer falls back to a default 5 kW. Currents are converted with the 51.2 V nominal battery voltage. These are the inverter's current settings: if your battery's BMS allows less current than the setting, the reported limit can be higher than the real one. These reads are optional: they never affect control, are read at most every 5 minutes after the regular registers, and are skipped on high-voltage Deye models. Hub users: four optional sensors (102, 108, 109, 128) were added to the YAML template; without them control works as before, only without the reported limits.
+
 ### Diagnostics
 
 - Register write read-back problems (ERROR or DENIED) are now visible: the control Status entity has a `readback_issues` attribute with the last 5 items (`key`, `expected`, `read`, `result`, `at`), cleared per key after a successful write, and a `volcast_control_readback` event is fired for each one.

@@ -381,6 +381,40 @@ async def test_link_event_makes_identity_pending_until_recheck_passes(hass, good
 
 
 @pytest.mark.asyncio
+async def test_reconnect_after_an_optional_read_timeout_keeps_identity(hass, goodwe_udp_sim):
+    # przekroczenie czasu odczytu opcjonalnego (limity chmury) zamyka kanał; wynikłe ponowne połączenie
+    # nie wymusza sprawdzenia tożsamości — każde inne nadal tak
+    clock = FakeClock()
+    conn = _conn(hass(), _target(goodwe_udp_sim), clock=clock)
+    try:
+        await conn.async_start()
+        await conn.async_poll()
+        assert conn.identity == "confirmed"
+        checks = []
+        original = conn.client.read_identity
+
+        async def counted():
+            checks.append(1)
+            return await original()
+        conn.client.read_identity = counted
+        conn.client.optional_resets += 1
+        clock.advance(10.0)
+        await conn.async_poll()                                # ten cykl: przekroczenie czasu, jeszcze bez połączenia
+        conn.stats.reconnects += 1                             # następny cykl łączy się na nowo
+        clock.advance(10.0)
+        await conn.async_poll()
+        assert conn.identity == "confirmed" and checks == []
+        conn.stats.reconnects += 1                             # ponowne połączenie bez naszego przekroczenia
+        clock.advance(10.0)
+        await conn.async_poll()
+        clock.advance(10.0)
+        await conn.async_poll()
+        assert checks                                          # zwykłe zdarzenie łącza — sprawdzenie tożsamości
+    finally:
+        await conn.async_stop()
+
+
+@pytest.mark.asyncio
 async def test_link_event_seen_during_read_drops_that_reading(hass, goodwe_udp_sim, sim_faults):
     clock = FakeClock()
     conn = _conn(hass(), _target(goodwe_udp_sim), clock=clock)

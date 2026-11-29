@@ -78,6 +78,8 @@ IDENTITY_RETRY_S = 600.0            # przy niezgodnej tożsamości — tylko spr
 IDENTITY_UDP_MAX_AGE_S = 3600.0     # UDP (bez połączenia): tożsamość co godzinę
 IDENTITY_MAX_AGE_S = 3600.0         # przed sesją zapisów: potwierdzenie nie starsze niż godzina
 TIMEOUT_STREAK = 3
+# Najwięcej oczekiwanych ponownych połączeń (po przekroczeniach czasu odczytów opcjonalnych) na zapas.
+_RECONNECT_CREDIT_MAX = 3
 RESOLVE_TIMEOUT_S = 2.0
 FRESH_WAIT_S = 10.0                 # powrót czeka na odpytywanie w toku najwyżej tyle
 HUB_MAP = "ha_modbus_map"           # odmowa: mapa czujników huba nie pokrywa bloków odczytu profilu
@@ -312,6 +314,8 @@ class DirectConnection:
         # klucze bez rejestru według sondy (wyjątek 2) — poza cyklem odpytywania: na łączu bez korelacji
         # odpowiedzi ich wyjątek byłby „poprzednią odpowiedzią” pasującą do następnego żądania
         self.unsupported = frozenset(unsupported)
+        # hub: odczyty opcjonalne (limity chmury) bez czujnika w mapie — poza odpytywaniem
+        self._optional_off: frozenset[str] = frozenset()
         self._resolve = resolve
         self.reading: DirectReading | None = None
         self.monitor = ContentionMonitor()
@@ -338,6 +342,9 @@ class DirectConnection:
         self._identity_tried: float | None = None
         self._recheck = False
         self._seen_reconnects = 0
+        # ponowne połączenia wywołane przekroczeniem czasu odczytu opcjonalnego (limity chmury) — oczekiwane
+        self._seen_optional_resets = 0
+        self._reconnect_credit = 0
         self._seen_peer_resets = 0
         self._identity_issue = f"direct_identity_changed_{getattr(entry, 'entry_id', '')}"
         self.fresh_wait_s = FRESH_WAIT_S
@@ -570,6 +577,7 @@ class DirectConnection:
             self._refuse(HUB_MAP, "the modbus hub sensors do not cover the inverter profile registers")
             return
         self._sync_map_issue(report)
+        self._optional_off = frozenset(report.optional_missing)
         try:
             cfg = HaModbusConfig(hub=str(self.target.get("hub")), device_address=int(self.target.get("unit_id")),
                                  registers=dict(report.registers))
@@ -661,7 +669,8 @@ class DirectConnection:
     async def _start_client(self, transport) -> None:
         # Połączenie próbne nagrywa surowe ramki odczytów (diagnostyka, złote wektory — zamaskowane).
         self.client = RegisterClient(transport, self.profile, clock=self._clock, utcnow=self._utcnow, salt=self._salt,
-                                     unreadable=self.unreadable | self.unsupported, record=self.trial)
+                                     unreadable=self.unreadable | self.unsupported | self._optional_off,
+                                     record=self.trial)
         await self.async_confirm_identity()
         if self._stopped:                                # stop w trakcie potwierdzania: bez zegara
             await self._release()
@@ -906,7 +915,15 @@ class DirectConnection:
         """Zdarzenie łącza (ponowne połączenie, zerwanie, seria przekroczeń czasu) → ponowne sprawdzenie;
         potwierdzona tożsamość spada do `pending` aż do udanego sprawdzenia."""
         stats = self.stats
-        event = stats.reconnects > self._seen_reconnects or stats.peer_resets > self._seen_peer_resets
+        resets = getattr(self.client, "optional_resets", 0) if self.client is not None else 0
+        if isinstance(resets, int) and resets >= self._seen_optional_resets:
+            self._reconnect_credit = min(_RECONNECT_CREDIT_MAX,
+                                         self._reconnect_credit + resets - self._seen_optional_resets)
+        self._seen_optional_resets = resets if isinstance(resets, int) else 0
+        new = max(0, stats.reconnects - self._seen_reconnects)
+        own = min(new, self._reconnect_credit)
+        self._reconnect_credit -= own
+        event = new > own or stats.peer_resets > self._seen_peer_resets
         self._seen_reconnects = stats.reconnects
         self._seen_peer_resets = stats.peer_resets
         if event or stats.consecutive_timeouts >= TIMEOUT_STREAK:
