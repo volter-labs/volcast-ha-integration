@@ -66,7 +66,11 @@ def test_deye_plan_covers_tou_block_and_respects_max():
     blocks = read_plan(DEYE)
     cov = _covered(blocks)
     assert set(range(146, 178)) - {147} - set(range(160, 166)) <= cov
-    assert _needed(DEYE) <= cov
+    # rejestry tylko dla limitów chmury (102, 108, 109, 128) — osobny plan opcjonalny, nie główny
+    from custom_components.volcast.core.modbus.blocks import optional_plan
+    optional = {b[0] for _k, b in optional_plan(DEYE)}
+    assert optional == {102, 108, 109, 128} and not optional & cov
+    assert _needed(DEYE) - optional <= cov
     assert all(n <= 100 for _, n in blocks)
     assert not cov & set(range(3, 8))                                 # numer seryjny
     no_tou = _covered(read_plan(DEYE, include_tou=False))

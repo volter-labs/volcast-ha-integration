@@ -12,11 +12,14 @@
 # Keep your existing sensors: these are additional. Each register needs exactly one `volcast_reg_<addr>` sensor.
 # You may use `device_address:` instead of `slave:` on current Home Assistant versions.
 # Signed values are decoded by Volcast from the raw word, so keep `uint16` for every register.
-# The list covers every register the Deye SG read plan needs (60 registers); a block with one missing
-# register is not read at all. Registers 102-109 and 128 are the battery capacity and current settings
-# (read only) that give the battery power limits sent to Volcast; 103-107 fill the gap of that block.
+# The list covers every register the Deye SG read plan needs: 51 required registers (a block with one
+# missing register is not read at all, and control does not start until all 51 are present) and 4 OPTIONAL
+# registers, 102, 108, 109 and 128 (battery capacity, max charge, max discharge and grid charge current
+# settings, read only). The optional ones only give the battery power limits sent to Volcast (low-voltage
+# units only); without them control works as before and Volcast uses the battery power from your settings.
 #
-# Bus load: 60 sensors polled every 30 s add roughly 2 requests per second on the RS485 bus. Keep the
+# Bus load: 55 sensors polled every 30 s add roughly 1.8 requests per second on the RS485 bus (the 4 optional
+# sensors may use a longer `scan_interval`, e.g. 300: they hold settings that rarely change). Keep the
 # recorder small by excluding them (in configuration.yaml):
 #   recorder:
 #     exclude:
@@ -84,41 +87,6 @@ sensors:
   - name: "Volcast reg 102"
     unique_id: volcast_reg_102
     address: 102
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 103"
-    unique_id: volcast_reg_103
-    address: 103
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 104"
-    unique_id: volcast_reg_104
-    address: 104
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 105"
-    unique_id: volcast_reg_105
-    address: 105
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 106"
-    unique_id: volcast_reg_106
-    address: 106
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 107"
-    unique_id: volcast_reg_107
-    address: 107
     slave: 1
     input_type: holding
     data_type: uint16

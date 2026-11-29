@@ -10,6 +10,7 @@ from tests.test_options_direct import DEYE, GW_V, flow  # noqa: I001 — najpier
 from custom_components.volcast import config_flow as cf_mod
 from custom_components.volcast.core.discovery.classify import is_inverter
 from custom_components.volcast.core.modbus.identity import device_fingerprint, identity_info
+from custom_components.volcast.core.modbus.blocks import optional_plan
 from custom_components.volcast.core.registers import RegisterImage
 from custom_components.volcast.core.transports.ha_modbus_map import required_addresses
 from tests.control.test_ha_modbus_control import HUB, UNIT, FakeHub, hub_words
@@ -136,6 +137,14 @@ def test_check_again_after_fixing_the_yaml_proceeds(monkeypatch):
     assert r["type"] == "create_entry"
 
 
+@pytest.mark.parametrize("drop", [tuple(range(102, 110)) + (128,), (108,), (103, 104, 105, 106, 107)])
+def test_hub_setup_never_needs_the_optional_limit_sensors(monkeypatch, drop):
+    # szablon sprzed limitów (51 czujników) albo brak części czujników limitów — konfiguracja przechodzi
+    f, hub = hub_flow(monkeypatch, drop=drop)
+    r = run(f.async_step_control_hub({"hub": HUB, "unit_id": UNIT}))
+    assert r["type"] == "create_entry"
+
+
 def test_valid_map_enables_direct_control_through_the_hub(monkeypatch):
     f, hub = hub_flow(monkeypatch)
     r = run(f.async_step_control_hub({"hub": HUB, "unit_id": UNIT}))
@@ -179,13 +188,15 @@ def test_form_prefills_the_saved_hub_target(monkeypatch):
 def test_yaml_snippet_is_valid_and_covers_the_profile_read_plan():
     doc = yaml.safe_load((ROOT / cf_mod.hub_template_path('deye-sg')).read_text("utf-8"))
     sensors = doc["sensors"]
-    assert {s["address"] for s in sensors} == set(required_addresses(DEYE)) and len(sensors) == 60
+    optional = {b[0] for _k, b in optional_plan(DEYE)}
+    assert optional == {102, 108, 109, 128}
+    assert {s["address"] for s in sensors} == set(required_addresses(DEYE)) | optional and len(sensors) == 55
     for s in sensors:
         assert s["unique_id"] == f"volcast_reg_{s['address']}"
         assert s["data_type"] == "uint16" and s["input_type"] == "holding"
         assert not {"scale", "offset", "precision", "swap"} & set(s)
         assert s["slave"] and s["scan_interval"] > 0
-    assert len({s["name"] for s in sensors}) == 60
+    assert len({s["name"] for s in sensors}) == 55
 
 
 def test_compact_ranges():

@@ -22,13 +22,17 @@ przeładowaniu opcji (także przy pierwszym parowaniu) pola nie ma, dopóki nie 
 chmura bierze wtedy moc z konfiguracji. Za niski limit szkodzi planowi bardziej niż za wysoki (za wysoki
 tnie moc znamionowa i sam BMS), więc wartości z dławionej próbki nie wysyłamy nigdy.
 
-Napięcie nominalne (`$.limits.battery_voltage_nominal_v`, np. 51,2 V baterii LV LFP): gdy profil je podaje,
-przeliczenie bierze min(nominalne, zmierzone) — napięcie spoczynkowe i przy ładowaniu jest wyżej od nominalnego,
-więc samo zmierzone zawyżyłoby moc. Zmierzone nieprawdopodobne albo brak odczytu = samo nominalne. Bez pola —
-jak dotąd, samo zmierzone (np. GoodWe: limit BMS przy napięciu chwilowym).
+Napięcie nominalne (`$.limits.battery_voltage_nominal_v`, np. 51,2 V baterii LV LFP) oznacza, że prądy są
+NASTAWAMI falownika (np. Deye 108/109/128), nie chwilowym limitem BMS: przeliczenie bierze min(nominalne,
+zmierzone) — napięcie spoczynkowe i przy ładowaniu jest wyżej od nominalnego, więc samo zmierzone zawyżyłoby
+moc; zmierzone nieprawdopodobne albo brak odczytu = samo nominalne; zmierzone powyżej
+`HV_VOLTAGE_FACTOR` × nominalne (bateria innej klasy niż profil, np. HV) = brak limitu. Nastawa nie zależy od
+SoC, więc bez pasma SoC i bez szczytu z doby (obniżona nastawa obowiązuje od razu). Bez pola — jak dotąd,
+samo zmierzone, z pasmem i szczytem (np. GoodWe: limit BMS przy napięciu chwilowym).
 
-Prąd ładowania z sieci (`$.limits.grid_charge_register`) daje `max_grid_charge_w` — to samo przeliczenie i to
-samo pasmo SoC co ładowanie, nigdy powyżej `max_charge_w` (falownik nie ładuje z sieci szybciej niż w ogóle).
+Prąd ładowania z sieci (`$.limits.grid_charge_register`) daje `max_grid_charge_w` — to samo przeliczenie co
+ładowanie i nigdy powyżej `max_charge_w`; bez znanego `max_charge_w` pola nie ma (falownik nie ładuje z sieci
+szybciej niż w ogóle, a bez limitu ładowania nie ma czym tego sprawdzić).
 Chmura czyta tylko znane pola bloku (nieznane pomija, reszta bloku zostaje).
 
 Te limity trafiają wyłącznie do chmury (planer); lokalny tor zapisu ich nie czyta.
@@ -56,6 +60,8 @@ LIMIT_SOURCES = frozenset({"profile", "registers", "entities", "user"})
 BMS_CURRENT_RANGE_A = (1.0, 1000.0)
 BATTERY_VOLTAGE_RANGE_V = (40.0, 1000.0)
 BMS_POWER_STEP_W = 100
+# Zmierzone napięcie baterii powyżej tylu × nominalne = bateria innej klasy niż profil (np. HV) — bez limitu.
+HV_VOLTAGE_FACTOR = 1.5
 # Pasmo SoC, w którym BMS nie dławi prądu: powyżej ok. 80 % BMS obniża dopuszczalny prąd ładowania
 # (ramka z GW8KN-ET: 9 A przy 83 % zamiast ok. 25 A), poniżej ok. 20 % — prąd rozładowania. Próbka spoza
 # pasma to chwilowe ograniczenie, nie zdolność baterii — do szczytu nie wchodzi.
@@ -89,8 +95,13 @@ def _ok(v, lo: float, hi: float) -> bool:
 
 
 def _voltage(measured_v, nominal_v) -> float | None:
-    """Napięcie przeliczenia: min(nominalne, zmierzone); jedno z nich, gdy drugie nieprawdopodobne."""
-    known = [float(v) for v in (measured_v, nominal_v) if _ok(v, *BATTERY_VOLTAGE_RANGE_V)]
+    """Napięcie przeliczenia: min(nominalne, zmierzone); jedno z nich, gdy drugie nieprawdopodobne.
+    Zmierzone powyżej `HV_VOLTAGE_FACTOR` × nominalne — None (bateria innej klasy niż profil)."""
+    measured = float(measured_v) if _ok(measured_v, *BATTERY_VOLTAGE_RANGE_V) else None
+    nominal = float(nominal_v) if _ok(nominal_v, *BATTERY_VOLTAGE_RANGE_V) else None
+    if measured is not None and nominal is not None and measured > HV_VOLTAGE_FACTOR * nominal:
+        return None
+    known = [v for v in (measured, nominal) if v is not None]
     return min(known) if known else None
 
 
@@ -163,7 +174,8 @@ def register_limits(base: Mapping | None, limits_spec: Mapping, values: Mapping,
     pojemność z opcji, źródło). Profil wskazuje klucze w `$.limits.max_charge_register`,
     `max_discharge_register`, `grid_charge_register`, `capacity_register`; bez wskazania pola nie liczymy.
     `battery_voltage_nominal_v` — napięcie nominalne (min ze zmierzonym, patrz docstring modułu).
-    Pojemność wpisana przez właściciela wygrywa z rejestrem. Próbka mocy tylko w paśmie SoC bez dławienia
+    Pojemność wpisana przez właściciela wygrywa z rejestrem; przy nastawach pojemność z rejestru odpada razem
+    z mocą, gdy napięcie nie pasuje do klasy baterii. Próbka mocy (poza nastawami) tylko w paśmie SoC bez dławienia
     BMS (patrz `CHARGE_SAMPLE_SOC_MAX`, `DISCHARGE_SAMPLE_SOC_MIN`); bez próbki w paśmie pola nie ma. `peaks`
     (z `now_s`) — szczyt z doby zamiast chwilowej mocy."""
     base = dict(base or {})
@@ -171,6 +183,7 @@ def register_limits(base: Mapping | None, limits_spec: Mapping, values: Mapping,
     soc = values.get("soc")
     soc_ok = _ok(soc, 0.0, 100.0)
     nominal = limits_spec.get(NOMINAL_VOLTAGE_FIELD)
+    settings = nominal is not None          # nastawy: bez pasma SoC i bez szczytu (docstring modułu)
 
     def read(field: str):
         key = limits_spec.get(field)
@@ -180,20 +193,20 @@ def register_limits(base: Mapping | None, limits_spec: Mapping, values: Mapping,
     for key, field in BMS_POWER_FIELDS.items():
         w = base.get(key)
         if w is None:
-            in_band = soc_ok and _SAMPLE_BAND[key](soc)
+            in_band = settings or (soc_ok and _SAMPLE_BAND[key](soc))
             w = (bms_power_w(read(field), values.get("battery_voltage_v"), rated, nominal_v=nominal)
                  if in_band else None)
-            if peaks is not None and key in peaks and now_s is not None:
+            if not settings and peaks is not None and key in peaks and now_s is not None:
                 peaks[key].observe(w, now_s)
                 w = peaks[key].peak(now_s)
             if w is not None and _ok(rated, _RATED_MIN, _RATED_MAX):
                 w = min(w, float(rated))          # moc znamionowa obniżona po zapisaniu szczytu
         powers[key] = w
     grid, charge = powers["max_grid_charge_w"], powers["max_charge_w"]
-    if grid is not None and charge is not None:
-        powers["max_grid_charge_w"] = min(grid, charge)
+    powers["max_grid_charge_w"] = min(grid, charge) if grid is not None and charge is not None else None
     capacity = base.get("battery_capacity_kwh")
-    if capacity is None:
+    if capacity is None and not (settings and _voltage(values.get("battery_voltage_v"), nominal) is None):
+        # pojemność z rejestru tylko tam, gdzie napięcie pasuje do klasy baterii profilu (jak moc)
         capacity = read("capacity_register")
     source = base.get("source")
     return executor_limits(rated_power_w=rated, battery_capacity_kwh=capacity,

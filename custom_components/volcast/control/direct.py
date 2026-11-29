@@ -312,6 +312,8 @@ class DirectConnection:
         # klucze bez rejestru według sondy (wyjątek 2) — poza cyklem odpytywania: na łączu bez korelacji
         # odpowiedzi ich wyjątek byłby „poprzednią odpowiedzią” pasującą do następnego żądania
         self.unsupported = frozenset(unsupported)
+        # hub: odczyty opcjonalne (limity chmury) bez czujnika w mapie — poza odpytywaniem
+        self._optional_off: frozenset[str] = frozenset()
         self._resolve = resolve
         self.reading: DirectReading | None = None
         self.monitor = ContentionMonitor()
@@ -570,6 +572,7 @@ class DirectConnection:
             self._refuse(HUB_MAP, "the modbus hub sensors do not cover the inverter profile registers")
             return
         self._sync_map_issue(report)
+        self._optional_off = frozenset(report.optional_missing)
         try:
             cfg = HaModbusConfig(hub=str(self.target.get("hub")), device_address=int(self.target.get("unit_id")),
                                  registers=dict(report.registers))
@@ -661,7 +664,8 @@ class DirectConnection:
     async def _start_client(self, transport) -> None:
         # Połączenie próbne nagrywa surowe ramki odczytów (diagnostyka, złote wektory — zamaskowane).
         self.client = RegisterClient(transport, self.profile, clock=self._clock, utcnow=self._utcnow, salt=self._salt,
-                                     unreadable=self.unreadable | self.unsupported, record=self.trial)
+                                     unreadable=self.unreadable | self.unsupported | self._optional_off,
+                                     record=self.trial)
         await self.async_confirm_identity()
         if self._stopped:                                # stop w trakcie potwierdzania: bez zegara
             await self._release()

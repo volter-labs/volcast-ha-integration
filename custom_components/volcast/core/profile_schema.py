@@ -46,6 +46,9 @@ _LIMIT_NEEDS_VOLTAGE = ("max_charge_register", "max_discharge_register", "grid_c
 # (osobna stała: import limitów tutaj zamknąłby cykl przez `guards` → `profile`).
 NOMINAL_VOLTAGE_FIELD = "battery_voltage_nominal_v"
 NOMINAL_VOLTAGE_RANGE_V = (40.0, 1000.0)
+# Opcjonalna lista kodów `identify.registers.device_type`, dla których odczyty tylko dla limitów są
+# odpytywane (np. Deye: tylko odmiany LV); inny albo nieznany kod = bez tych odczytów.
+LIMIT_DEVICE_TYPES_FIELD = "device_types"
 INTENTS = ("charge_grid", "charge_pv", "discharge_forced", "sell", "self_consume", "standby")
 # Tylko te intencje wychodzą z rozstrzygania slotu z gwarantowaną mocą (silnik tryb+nastawa).
 POWERED_INTENTS = ("charge_grid", "sell", "discharge_forced")
@@ -1072,7 +1075,7 @@ def validate_profile(raw: object, *, parse_tree: bool = False) -> list[str]:
             v.err("$.write_policy.max_state_age_s", "oczekiwano liczby > 0")
 
     lim = v.obj(top.get("limits"), "$.limits", ("battery_temp_c", "rated_power_register"),
-                (*LIMIT_REGISTERS, NOMINAL_VOLTAGE_FIELD))
+                (*LIMIT_REGISTERS, NOMINAL_VOLTAGE_FIELD, LIMIT_DEVICE_TYPES_FIELD))
     if lim is not None:
         _limit_registers(v, lim, rd if isinstance(rd, dict) else {})
         if NOMINAL_VOLTAGE_FIELD in lim:
@@ -1080,6 +1083,17 @@ def validate_profile(raw: object, *, parse_tree: bool = False) -> list[str]:
             lo, hi = NOMINAL_VOLTAGE_RANGE_V
             if v.num(lim[NOMINAL_VOLTAGE_FIELD], path) and not lo <= lim[NOMINAL_VOLTAGE_FIELD] <= hi:
                 v.err(path, f"oczekiwano liczby {lo:g}–{hi:g}")
+        if LIMIT_DEVICE_TYPES_FIELD in lim:
+            path = f"$.limits.{LIMIT_DEVICE_TYPES_FIELD}"
+            dt = ident_regs.get("device_type") if isinstance(ident_regs, dict) else None
+            expect = dt.get("expect") if isinstance(dt, dict) else None
+            codes = lim[LIMIT_DEVICE_TYPES_FIELD]
+            if not isinstance(codes, list) or not codes or len(set(map(repr, codes))) != len(codes):
+                v.err(path, "oczekiwano niepustej listy kodów bez powtórzeń")
+            elif not isinstance(expect, list):
+                v.err(path, "wymaga identify.registers.device_type.expect")
+            elif any(isinstance(c, bool) or not isinstance(c, int) or c not in expect for c in codes):
+                v.err(path, "każdy kod musi być z identify.registers.device_type.expect")
         t = v.obj(lim.get("battery_temp_c"), "$.limits.battery_temp_c", ("min", "max"))
         if t is not None and v.num(t.get("min"), "$.limits.battery_temp_c.min") \
                 and v.num(t.get("max"), "$.limits.battery_temp_c.max") and t["min"] >= t["max"]:

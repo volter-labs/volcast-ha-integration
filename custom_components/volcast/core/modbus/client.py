@@ -27,6 +27,15 @@
   HA odświeżanych osobno), daje zamiast tego NAJSTARSZY stempel wszystkich przeczytanych bloków
   (`last_read_at_mono` po każdym bloku, zegar monotoniczny): obraz w połowie odświeżony po naszym zapisie
   nie jest „odczytem po zapisie”. Blok bez znanego wieku = blok bez odczytu.
+* Odczyty opcjonalne (`blocks.optional_plan`, rejestry tylko dla limitów chmury) idą PO wszystkich blokach
+  planu głównego, osobno od jego limitu czasu: jedna próba na blok, przekroczenie czasu albo zerwanie kończy
+  fazę opcjonalną (bez wpływu na odczyt cyklu), nie częściej niż co `OPTIONAL_POLL_S`. Słowa trzymamy do
+  `OPTIONAL_MAX_AGE_S` i dokładamy do obrazu każdego cyklu (nastawy zmieniają się rzadko; bez tego limit
+  znikałby i wracał co cykl). Klucz z `OPTIONAL_MAX_FAILURES` nieudanymi odczytami z rzędu nie jest już
+  odpytywany do końca sesji klienta. Profil z `limits.device_types` odpytuje je tylko na urządzeniu o kodzie
+  `device_type` z tej listy (kod z odczytu tożsamości albo z jednego odczytu w fazie opcjonalnej) — np. Deye
+  HV nie dostaje limitów przeliczonych napięciem baterii LV. Łącze bez korelacji odpowiedzi — bez fazy
+  opcjonalnej. Wiek obrazu (`image_at_mono`) liczą tylko bloki planu głównego.
 """
 from __future__ import annotations
 
@@ -36,14 +45,18 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable
 
-from ..registers import RegisterImage
+from ..registers import RegisterImage, decode
 from ..transports.base import LinkDown, ModbusException, RegisterTransport, RequestTimeout, TransportError
-from .blocks import block_key, block_unit, make_block, read_kwargs, read_plan, split_block
+from .blocks import block_key, block_unit, make_block, optional_plan, read_kwargs, read_plan, split_block
 from .identity import device_fingerprint
 from .reading import DirectReading, build_reading
 from .views import needs_disambiguation, poll_order, prev_read_count, separators_for
 
 DEFAULT_CYCLE_BUDGET_S = 5.0
+# Odczyty opcjonalne (limity chmury): odstęp odpytywania, wiek trzymanych słów, próg wyłączenia na sesję.
+OPTIONAL_POLL_S = 300.0
+OPTIONAL_MAX_AGE_S = 3600.0
+OPTIONAL_MAX_FAILURES = 3
 _DEFAULT_TIMEOUT_S = 2.0
 
 
@@ -89,6 +102,13 @@ class RegisterClient:
         self._cycle_ages: list[float] | None = None
         # słowa z ostatnich odczytów całych bloków: adres (adres połączenia) albo (urządzenie, adres)
         self._known: dict[int | tuple[int, int], int] = {}
+        # odczyty opcjonalne: klucz → (blok, słowa, chwila odczytu); nieudane z rzędu; wyłączone na sesję
+        self._opt_words: dict[str, tuple[tuple, list[int], float]] = {}
+        self._opt_fail: dict[str, int] = {}
+        self.optional_off: set[str] = set()
+        self._opt_next: float | None = None
+        # kod `device_type` urządzenia (z odczytu tożsamości albo fazy opcjonalnej); None = nieznany
+        self.device_type: int | None = None
 
     def _on_frame(self, req, request: bytes, response: bytes | None) -> None:
         if getattr(req, "fc", None) != 3:
@@ -176,6 +196,7 @@ class RegisterClient:
 
     async def _read_state(self, plan, started, started_utc, lost, frames, blocks) -> DirectReading:
         last_err: TransportError | None = None
+        aborted = False
         for i, block in enumerate(plan):
             try:
                 if self._disambiguate:
@@ -196,15 +217,94 @@ class RegisterClient:
                         last_err = await self._read_split(block, blocks, frames, lost) or err
             if _aborts(last_err):
                 frames.extend(_frame(b, False) for b in plan[i + 1:])
+                aborted = True
                 break
-        self.last_frames = frames
         if not blocks:
+            self.last_frames = frames
             raise last_err or TransportError("nothing read")
+        if not aborted:
+            await self._read_optional(frames)
+        self._merge_optional(blocks)
+        self.last_frames = frames
         at_mono, at_utc = started, started_utc
         if self._cycle_ages:
             at_mono = min(self._cycle_ages)
             at_utc = started_utc + timedelta(seconds=at_mono - started)
         return build_reading(self.profile, RegisterImage.from_blocks(blocks), at_mono=at_mono, at_utc=at_utc)
+
+    # ── odczyty opcjonalne (limity chmury) ──
+
+    def _device_types(self):
+        return (self.profile.raw.get("limits") or {}).get("device_types")
+
+    def _note_device_type(self, image: RegisterImage) -> None:
+        spec = (self.profile.raw.get("identify", {}).get("registers", {}) or {}).get("device_type")
+        if not isinstance(spec, dict):
+            return
+        try:
+            value = decode(spec, image)
+        except Exception:  # noqa: BLE001 — brak słowa: kod nieznany
+            return
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and float(value).is_integer():
+            self.device_type = int(value)
+
+    async def _optional_allowed(self) -> bool:
+        """Profil bez `limits.device_types` — zawsze; z listą — tylko znany kod z listy."""
+        types = self._device_types()
+        if not isinstance(types, list):
+            return True
+        if self.device_type is None:
+            spec = (self.profile.raw.get("identify", {}).get("registers", {}) or {}).get("device_type")
+            if not isinstance(spec, dict) or "addr" not in spec:
+                return False
+            block = make_block(int(spec["addr"]), 1, spec.get("fc", 3), spec.get("unit_id"))
+            try:
+                words = await self.read_block(*block, tries=1)
+            except TransportError:
+                return False
+            self._note_device_type(RegisterImage.from_blocks({block_key(block): list(words)}))
+        return self.device_type in types
+
+    async def _read_optional(self, frames: list[dict]) -> None:
+        """Faza opcjonalna po planie głównym (patrz docstring modułu); nigdy nie rzuca błędu transportu."""
+        if self._disambiguate:
+            return
+        plan = optional_plan(self.profile, exclude=self.unreadable | self.optional_off)
+        now = self._clock()
+        if not plan or (self._opt_next is not None and now < self._opt_next):
+            return
+        self._opt_next = now + OPTIONAL_POLL_S
+        ages, self._cycle_ages = self._cycle_ages, None        # wiek obrazu: tylko plan główny
+        try:
+            if not await self._optional_allowed():
+                return
+            for key, block in plan:
+                try:
+                    words = await self.read_block(*block, tries=1)
+                except TransportError as err:
+                    frames.append(_frame(block, False))
+                    self._opt_fail[key] = self._opt_fail.get(key, 0) + 1
+                    if self._opt_fail[key] >= OPTIONAL_MAX_FAILURES:
+                        self.optional_off.add(key)
+                        self._opt_words.pop(key, None)
+                    if isinstance(err, (RequestTimeout, LinkDown)):
+                        break
+                    continue
+                frames.append(_frame(block, True))
+                self._opt_fail[key] = 0
+                self._opt_words[key] = (tuple(block), list(words), self._clock())
+        finally:
+            self._cycle_ages = ages
+
+    def _merge_optional(self, blocks: dict) -> None:
+        """Świeże słowa odczytów opcjonalnych do obrazu cyklu; starsze niż `OPTIONAL_MAX_AGE_S` odpadają."""
+        now = self._clock()
+        for key in list(self._opt_words):
+            block, words, at = self._opt_words[key]
+            if key in self.unreadable or key in self.optional_off or now - at > OPTIONAL_MAX_AGE_S:
+                del self._opt_words[key]
+                continue
+            blocks.setdefault(block_key(block), words)
 
     async def _read_split(self, block, blocks, frames, lost) -> TransportError | None:
         """Blok z dziurą nieobsługiwaną przez urządzenie → zakresy kluczy osobno.
@@ -319,7 +419,9 @@ class RegisterClient:
                 blocks[block_key(block)] = await self.read_block(*block)
             except TransportError:
                 return None
-        return device_fingerprint(self._salt, self.profile, RegisterImage.from_blocks(blocks))
+        image = RegisterImage.from_blocks(blocks)
+        self._note_device_type(image)
+        return device_fingerprint(self._salt, self.profile, image)
 
 
 def _known_keys(block) -> list:

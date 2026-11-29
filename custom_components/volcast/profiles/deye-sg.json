@@ -3,7 +3,7 @@
   "id": "deye-sg",
   "label": "Deye SUN-xK-SG (three-phase hybrid, low/high voltage battery)",
   "status": "draft",
-  "status_note": "Community register maps only; nothing verified on hardware. Three-phase register map (SG0xLP3/SG0xHP3 family) chosen to match the addresses cited in `sources`; single-phase units need a different read block. Battery voltage scale (0.01) is confirmed for the low-voltage variant only, the high-voltage variant may use 0.1 — unconfirmed. Live-test checklist addition: verify phase/voltage variant (device_type code) and the whole read block against the real unit before any register here is trusted. Not used for control until verified. Battery power limits and capacity (registers 102, 108, 109, 128) are converted with the 51.2 V nominal of a low-voltage battery, never above the measured voltage; on a high-voltage unit they would be understated, not overstated.",
+  "status_note": "Community register maps only; nothing verified on hardware. Three-phase register map (SG0xLP3/SG0xHP3 family) chosen to match the addresses cited in `sources`; single-phase units need a different read block. Battery voltage scale (0.01) is confirmed for the low-voltage variant only, the high-voltage variant may use 0.1 — unconfirmed. Live-test checklist addition: verify phase/voltage variant (device_type code) and the whole read block against the real unit before any register here is trusted. Not used for control until verified. Battery power limits and capacity (registers 102, 108, 109, 128) are optional reads that never gate control or the hub check; they are read only on the low-voltage device types (limits.device_types 5 and 1280, none on high-voltage units) and converted with the 51.2 V nominal, never above the measured voltage, and dropped when the measured voltage is above 1.5 x nominal. They are the inverter current SETTINGS: a lower BMS current limit is not read yet, so a setting above the BMS limit overstates the power.",
   "control_model": "time_window",
   "sources": [
     {"what": "register map (three-phase battery/PV/grid/load block)", "ref": "kellerza/sunsynk three_phase_lv.py and three_phase_common.py sensor definitions, unverified"},
@@ -72,7 +72,8 @@
     "max_discharge_register": "bms_discharge_current_max_a",
     "grid_charge_register": "grid_charge_current_max_a",
     "capacity_register": "battery_capacity_kwh",
-    "battery_voltage_nominal_v": 51.2
+    "battery_voltage_nominal_v": 51.2,
+    "device_types": [5, 1280]
   },
   "ha": {
     "integrations": [

@@ -11,7 +11,7 @@
 
 ### Deye battery power limits
 
-- Deye SG LV three-phase inverters (direct connection and Modbus hub): the integration now reads the battery capacity and the maximum charge, discharge and grid charge current settings (registers 102, 108, 109 and 128, read only) and reports the battery capacity and power limits to Volcast, so the plan no longer falls back to a default 5 kW. Currents are converted with the 51.2 V nominal battery voltage, never above the measured voltage, so the limits are not overstated. Hub users: the YAML template now lists 60 registers; add the new sensors 102-109 and 128.
+- Deye SG LV three-phase inverters (direct connection and Modbus hub): the integration now reads the battery capacity and the maximum charge, discharge and grid charge current settings (registers 102, 108, 109 and 128, read only) and reports the battery capacity and power limits to Volcast, so the plan no longer falls back to a default 5 kW. Currents are converted with the 51.2 V nominal battery voltage, never above the measured voltage, so the limits are not overstated. These reads are optional: they never affect control, are read at most every 5 minutes after the regular registers, and are skipped on high-voltage Deye models. Hub users: four optional sensors (102, 108, 109, 128) were added to the YAML template; without them control works as before, only without the reported limits.
 
 ### Diagnostics
 
