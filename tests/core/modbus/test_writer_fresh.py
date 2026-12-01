@@ -1,10 +1,13 @@
 """Pisarz na hubie HA (`ha_modbus`): słowo przed zapisem ze stanu czujnika nie starszego niż
-`PRE_WRITE_MAX_AGE_S` (`demand_fresh`) — odczyt-modyfikacja-zapis pól bitowych i zapis warunkowy powrotu
+`PRE_WRITE_MAX_AGE_S` (`read_fresh`) — odczyt-modyfikacja-zapis pól bitowych i zapis warunkowy powrotu
 nie mogą składać słowa ze stanu sprzed ostatniego (rzadkiego) odpytania czujnika."""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
+from custom_components.volcast.const import STOP_WRITE_TIMEOUT_S
 from custom_components.volcast.core.modbus import writer as writer_mod
 from custom_components.volcast.core.modbus.client import RegisterClient
 from custom_components.volcast.core.modbus.writer import KEPT, RegisterWriter
@@ -57,6 +60,11 @@ def test_pre_write_max_age_is_ten_seconds():
     assert writer_mod.PRE_WRITE_MAX_AGE_S == 10.0
 
 
+def test_pre_write_refresh_wait_fits_the_stop_budget():
+    # odczyt przed zapisem + ramka trybu neutralnego przy zatrzymaniu w budżecie 10 s
+    assert writer_mod.PRE_WRITE_REFRESH_TIMEOUT_S <= STOP_WRITE_TIMEOUT_S / 2
+
+
 @pytest.mark.asyncio
 async def test_bit_write_keeps_owner_bit_set_after_the_last_sensor_poll(clock, writer_sleeps):
     inv, w = _hub(clock)
@@ -86,10 +94,59 @@ async def test_no_refresh_before_write_is_error_without_a_frame(clock, writer_sl
     inv.refresh_on_request = False                  # hub nie odświeża czujnika (zajęty, błąd magistrali)
     clock.advance(280.0)
     inv.bank[GC2] = 0b10
+    start = clock.now
     assert await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1)) == ERROR
     assert inv.hass.services.writes() == [] and inv.bank[GC2] == 0b10
     # przekroczenie czasu jest ostateczne dla klucza: bez ponowień odczytu na starym słowie
     assert _updates(inv) == 1 and writer_sleeps == []
+    # czekanie ograniczone własnym terminem, nie `readback_timeout_s` odczytu zwrotnego
+    assert clock.now - start <= writer_mod.PRE_WRITE_REFRESH_TIMEOUT_S + 1.0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cycle_poll_cannot_hand_a_stale_word_to_the_writer(clock, writer_sleeps):
+    """Odpytanie cyklu (własny zamek, bez wyłączności z pisarzem) czyta ten sam rejestr w trakcie czekania
+    pisarza na odświeżenie — nie może zdjąć wymagania świeżości ani przepuścić starego słowa do ramki."""
+    inv, w = _hub(clock, readback_timeout_s=65.0, readback_poll_s=0.5)
+    inv.refresh_on_request = False
+    clock.advance(280.0)
+    inv.bank[GC2] = 0b10                            # bit właściciela po ostatnim odpytaniu
+    task = asyncio.ensure_future(w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1)))
+    for _ in range(3):
+        await asyncio.sleep(0)                      # pisarz czeka na odświeżenie
+    clock.advance(100.0)                            # odpytanie cyklu sprawdza stan PIERWSZE po terminie
+    try:
+        await w.client.transport.read(GC2, 1)       # stare słowo albo przekroczenie czasu — bez znaczenia
+    except RequestTimeout:
+        pass
+    assert await task == ERROR
+    assert inv.hass.services.writes() == [] and inv.bank[GC2] == 0b10
+
+
+@pytest.mark.asyncio
+async def test_closed_hub_transport_is_error_without_a_frame(clock, writer_sleeps):
+    inv, w = _hub(clock)
+    await w.client.transport.close()
+    assert await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1)) == ERROR
+    assert inv.hass.services.writes() == []
+
+
+@pytest.mark.asyncio
+async def test_write_outside_budget_also_keeps_owner_bit(clock, writer_sleeps):
+    inv, w = _hub(clock)
+    clock.advance(280.0)
+    inv.bank[GC2] = 0b10
+    assert await w.async_write_outside_budget(RegisterWrite("tou.2.grid_charge", GC2, 1)) == OK
+    assert inv.bank[GC2] == 0b11
+
+
+@pytest.mark.asyncio
+async def test_schedule_off_already_off_by_owner_sends_no_frame(clock, writer_sleeps):
+    inv, w = _hub(clock)
+    clock.advance(280.0)
+    inv.bank[EN] = 0xFE                             # właściciel wyłączył harmonogram; czujnik nadal 0xFF
+    assert await w.async_write(RegisterWrite("tou_enable", EN, 0xFE)) == OK
+    assert inv.hass.services.writes() == [] and _updates(inv) == 1
 
 
 @pytest.mark.asyncio

@@ -41,16 +41,15 @@ wywołania pod jednym zamkiem, a czujnik zapisuje stan zaraz po swoim odczycie, 
 zapisu nie dostanie stempla późniejszego niż T. Odczyt nieświeżego rejestru prosi raz o odświeżenie
 (`homeassistant.update_entity`, bez czekania) i czeka do terminu `readback_timeout_s` liczonego od
 zapisu; po terminie `RequestTimeout` (odczyt zwrotny nieznany, nie sukces). Rejestry niezapisane
-czytamy od razu, bez względu na wiek — chyba że wołający zażąda świeżego słowa.
+czytamy od razu, bez względu na wiek — chyba że wołający zażąda świeżego słowa (`read_fresh`).
 
-Wymuszony świeży odczyt: `demand_fresh(adresy, max_age_s)` (np. przed odczytem-modyfikacją-zapisem, gdy
-czujnik ma długi `scan_interval`) zakłada dla zmapowanych adresów ten sam wpis co zapis, ze stemplem
-wymaganym `teraz_utc − max_age_s` i terminem `readback_timeout_s` od żądania. Najbliższy `read` przepuszcza
-czujnik stemplowany później bez żadnego żądania, a starszy odświeża jak po zapisie (jedno `update_entity`,
-czekanie, po terminie `RequestTimeout`). Wpis po zapisie ma pierwszeństwo — żądanie go nie zmienia (stempel
-zapisu jest ostrzejszy, a termin liczony od zapisu); zapis przejmuje wpis żądania. Niespełnione żądanie
-przepada z odczytem, który zakończył się `RequestTimeout` — następne odczyty czytają jak przed żądaniem; nowe
-żądanie zastępuje wpis wcześniejszego (nowy termin i ponowna prośba o odświeżenie).
+Świeży odczyt: `read_fresh(adres, liczba, max_age_s=…, timeout_s=…)` (np. przed odczytem-modyfikacją-zapisem,
+gdy czujnik ma długi `scan_interval`) zwraca słowa wyłącznie wtedy, gdy KAŻDY czujnik zakresu ma stan
+stemplowany po `teraz_utc − max_age_s` (próg liczony przy wywołaniu) i — dla rejestru z zapisem w toku —
+po zapisie. Starszy czujnik dostaje jedno `update_entity`; brak świeżego stanu do terminu `timeout_s` (od
+wywołania) → `RequestTimeout`. Wymaganie i termin żyją tylko w tym wywołaniu: równoległy odczyt (odpytanie
+cyklu) ani przekroczenie czasu nie zmieniają stanu współdzielonego, więc nie mogą przepuścić starego słowa
+do świeżego odczytu ani zatrzymać zwykłego odczytu na cudzym terminie.
 
 WARUNEK mapy: wyłącznie czujniki bazowe platformy `modbus` (`sensor.*`), jeden na rejestr, które same
 czytają swój rejestr przez hub. Czujniki `slave_count`/`virtual_count` (`SlaveSensor`, encja koordynatora)
@@ -473,8 +472,6 @@ class HaModbusTransport:
             else (lambda eid: bus_sensor_problem(hass, eid))
         # zapisy w toku: adres → (czas zapisu UTC, termin odczytu zwrotnego na zegarze monotonicznym)
         self._pending: dict[int, tuple[datetime, float]] = {}
-        # adresy, których wpis w `_pending` pochodzi z `demand_fresh` (nie z zapisu)
-        self._demanded: set[int] = set()
         # „żywość” po starcie: encja → (obiekt encji, stempel PIERWSZEGO stanu z wartością, jaki widzieliśmy);
         # rejestr czytelny dopiero przy stemplu późniejszym (patrz `_live`). `live_only=False` — tylko podgląd
         # kreatora (bez zapisu i migawki).
@@ -503,11 +500,7 @@ class HaModbusTransport:
                    fc: int = FC_READ, unit: int | None = None) -> list[int]:
         """Słowa `addr … addr+count-1` z czujników. `tries` bez znaczenia (odczyt stanu jest lokalny)."""
         self._check_open()
-        if not _int(addr) or not _int(count) or count < 1 or addr < 0 or addr + count > _U16_MAX + 1:
-            raise ValueError("register range out of bounds")
-        addrs = range(addr, addr + count)
-        if fc != FC_READ or (unit is not None and unit != self.cfg.device_address):
-            raise MissingRegister(addrs)       # mapa: tylko rejestry holding urządzenia huba
+        addrs = self._holding_range(addr, count, fc, unit)
         refresh_asked = False
         self._observe_all()
         while True:
@@ -522,12 +515,43 @@ class HaModbusTransport:
             if now >= deadline:
                 self.stats.timeouts += 1
                 self.stats.consecutive_timeouts += 1
-                # żądanie świeżości przepada razem z tym odczytem: następny zwykły odczyt dostaje słowo jak
-                # przed żądaniem (stare, ale poprawne); wpis po zapisie zostaje — stan zapisany nieznany
-                for a in stale:
-                    if a in self._demanded:
-                        self._demanded.discard(a)
-                        self._pending.pop(a, None)
+                raise RequestTimeout("register sensors not refreshed after write")
+            if not refresh_asked:
+                refresh_asked = True
+                await self._request_refresh(stale)
+                continue                       # odświeżenie mogło już dojść — sprawdź przed czekaniem
+            await self._sleep(min(self.cfg.readback_poll_s, deadline - now))
+
+    async def read_fresh(self, addr: int, count: int, *, max_age_s: float, timeout_s: float,
+                         unit: int | None = None) -> list[int]:
+        """Słowa `addr … addr+count-1` ze stanów czujników stemplowanych po `teraz_utc − max_age_s` (i po
+        zapisie w toku); starszy czujnik — jedno `update_entity`; po `timeout_s` `RequestTimeout` (patrz
+        docstring modułu). Wymaganie sprawdzane dla wszystkich słów naraz, w chwili zwrotu."""
+        self._check_open()
+        addrs = self._holding_range(addr, count, FC_READ, unit)
+        for name, v in (("max_age_s", max_age_s), ("timeout_s", timeout_s)):
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"{name} must be a non-negative finite number")
+        try:
+            required = self._utcnow() - timedelta(seconds=max_age_s)
+        except OverflowError:
+            raise ValueError("max_age_s out of range") from None
+        deadline = self._clock() + timeout_s
+        refresh_asked = False
+        self._observe_all()
+        while True:
+            words, written = self._image(addrs)
+            # bez `await` między obrazem a sprawdzeniem stempli — słowa i stemple z tej samej chwili
+            stale = sorted({*written, *(a for a in addrs if not _fresh(self._state(self._registers[a]), required))})
+            if not stale:
+                self.stats.last_ok_mono = self._clock()
+                self.last_read_at_mono = self.image_at_mono(addrs)
+                self.stats.consecutive_timeouts = 0
+                return words
+            now = self._clock()
+            if now >= deadline:
+                self.stats.timeouts += 1
+                self.stats.consecutive_timeouts += 1
                 raise RequestTimeout("register sensors not refreshed in time")
             if not refresh_asked:
                 refresh_asked = True
@@ -535,34 +559,16 @@ class HaModbusTransport:
                 continue                       # odświeżenie mogło już dojść — sprawdź przed czekaniem
             await self._sleep(min(self.cfg.readback_poll_s, deadline - now))
 
-    def demand_fresh(self, addrs: Iterable[int], max_age_s: float) -> None:
-        """Najbliższy `read` tych adresów zwraca słowa ze stanów nie starszych niż `max_age_s` (patrz docstring
-        modułu). Adres spoza mapy pomijamy (odczyt i tak da `MissingRegister`); wpis po zapisie zostaje bez zmian."""
-        self._check_open()
-        if not isinstance(max_age_s, (int, float)) or isinstance(max_age_s, bool) \
-                or not math.isfinite(max_age_s) or max_age_s < 0:
-            raise ValueError("max_age_s must be a non-negative finite number")
-        try:
-            wanted = list(addrs)
-        except TypeError:
-            raise ValueError("register addresses must be an iterable of ints") from None
-        if not all(_int(a) and 0 <= a <= _U16_MAX for a in wanted):
-            raise ValueError("register addresses must be ints in the u16 range")
-        try:
-            required = self._utcnow() - timedelta(seconds=max_age_s)
-        except OverflowError:
-            raise ValueError("max_age_s out of range") from None
-        deadline = self._clock() + self.cfg.readback_timeout_s
-        for a in wanted:
-            if a not in self._registers:
-                continue
-            if a in self._pending and a not in self._demanded:
-                continue                       # odczyt zwrotny po zapisie — ostrzejszy stempel, termin od zapisu
-            self._pending[a] = (required, deadline)
-            self._demanded.add(a)
+    def _holding_range(self, addr: int, count: int, fc: int, unit: int | None) -> range:
+        if not _int(addr) or not _int(count) or count < 1 or addr < 0 or addr + count > _U16_MAX + 1:
+            raise ValueError("register range out of bounds")
+        addrs = range(addr, addr + count)
+        if fc != FC_READ or (unit is not None and unit != self.cfg.device_address):
+            raise MissingRegister(addrs)       # mapa: tylko rejestry holding urządzenia huba
+        return addrs
 
     def _image(self, addrs: range) -> tuple[list[int], list[int]]:
-        """(słowa, adresy jeszcze nieświeże po zapisie albo żądaniu świeżości); brak/niepoprawna wartość — wyjątek."""
+        """(słowa, adresy jeszcze nieświeże po zapisie); brak/niepoprawna wartość — wyjątek."""
         words: list[int] = []
         missing: list[int] = []
         bad: list[int] = []
@@ -590,8 +596,7 @@ class HaModbusTransport:
             pending = self._pending.get(a)
             if pending is not None:
                 if _fresh(state, pending[0]):
-                    del self._pending[a]       # odświeżony po zapisie/żądaniu — dalej zwykły odczyt
-                    self._demanded.discard(a)
+                    del self._pending[a]       # odświeżony po zapisie — dalej zwykły odczyt
                 else:
                     stale.append(a)
         if unsupported:
@@ -759,7 +764,6 @@ class HaModbusTransport:
         deadline = self._clock() + self.cfg.readback_timeout_s
         for a in range(addr, addr + count):
             self._pending[a] = (written, deadline)
-            self._demanded.discard(a)          # wpis zapisu przejmuje wpis żądania świeżości
 
     def _unit_param(self) -> str:
         fields = _schema_fields(self.hass)

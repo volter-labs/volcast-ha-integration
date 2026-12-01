@@ -64,10 +64,11 @@ właściciela, bez składania bitów).
 
 Hub Home Assistanta (`ha_modbus`) nie czyta ramką, tylko stan czujnika, który bywa odpytywany co kilka minut.
 Dlatego odczyt przed zapisem — dla każdego zapisu: planu, powrotu do bazy, wyłączenia harmonogramu i zapisu
-warunkowego `only_from` — żąda najpierw słów nie starszych niż `PRE_WRITE_MAX_AGE_S` (`demand_fresh`;
-starszy czujnik dostaje jedno `update_entity`). Brak świeżego stanu w terminie transportu → ERROR, nic nie
-wysłano, bez ponowień odczytu (ponowienie przeczytałoby stare słowo). Odczyt zwrotny żądania nie potrzebuje:
-transport sam czeka na stan stemplowany po zapisie.
+warunkowego `only_from` — czyta słowa ze stanów nie starszych niż `PRE_WRITE_MAX_AGE_S` (`read_fresh`;
+starszy czujnik dostaje jedno `update_entity`, czekanie najwyżej `PRE_WRITE_REFRESH_TIMEOUT_S`). Wymaganie
+żyje tylko w tym wywołaniu (równoległe odpytanie cyklu go nie zdejmie). Brak świeżego stanu → ERROR, nic nie
+wysłano, bez ponowień odczytu. Odczyt zwrotny świeżości nie żąda: transport sam czeka na stan stemplowany
+po zapisie.
 
 Ponowną wysyłkę (tylko UDP, przy całkowitej ciszy) i reset kanału po przekroczeniu czasu
 robi transport — odczyt zwrotny (i każde jego ponowienie) idzie świeżym kanałem. Odczyt
@@ -100,7 +101,7 @@ from typing import Callable, Collection, Iterable
 from ..control.readback import ReadbackSink
 from ..profile import DEFAULT_READBACK_SETTLE_S
 from ..registers import RegisterError, RegisterWrite, join_words, write_layout, write_scale
-from ..transports.base import ModbusException, RequestTimeout, TransportError
+from ..transports.base import ModbusException, TransportError
 from ..transports.modbus_frames import FC_WRITE_MULTIPLE
 from ..transports.stream import StreamTransport
 from ..write_sequence import DENIED, ERROR, OK, OK_ADJUSTED, UNSUPPORTED, AdjustedOutcome
@@ -122,11 +123,16 @@ READ_RETRY_FALLBACK_S = 1.1            # transport nieznany: ≥ domyślne backo
 _RECONNECT_MARGIN_S = 0.1              # zapas ponad czekanie transportu strumieniowego
 # Ponowne odczyty zwrotne po odczekaniu, zanim wartość sprzed zapisu stanie się odmową.
 READBACK_SETTLE_READS = 2
-# Transport ze stanem czujników zamiast ramki (hub HA, `demand_fresh`): słowo przed zapisem ze stanu nie
+# Transport ze stanem czujników zamiast ramki (hub HA, `read_fresh`): słowo przed zapisem ze stanu nie
 # starszego niż tyle sekund. Czujnik programu bywa odpytywany co 300 s — bez wymuszenia odczyt-modyfikacja-
 # zapis złożyłby słowo sprzed zmiany właściciela (jego bity nadpisane), a zapis warunkowy powrotu
 # rozstrzygałby na starej wartości. 10 s: dłużej niż jedno odpytanie huba, krócej niż reakcja człowieka.
 PRE_WRITE_MAX_AGE_S = 10.0
+# Najdłuższe czekanie na to odświeżenie (osobno od `readback_timeout_s` odczytu zwrotnego, 65 s). Hub HA
+# obsługuje `update_entity` pod swoim zamkiem: jeden odczyt to ułamek sekundy, kolejka czujników — kilka
+# sekund. 5 s mieści odczyt przed zapisem, ramkę i jej wysłanie w budżecie zatrzymania (STOP_WRITE_TIMEOUT_S,
+# 10 s, z czekaniem na zamek pisarza); dłużej = hub nie odpowiada — ERROR bez ramki, ponowienie w cyklu.
+PRE_WRITE_REFRESH_TIMEOUT_S = 5.0
 # Zapis warunkowy (`only_from`): świeży odczyt przed zapisem pokazał wartość spoza dozwolonych —
 # nic nie wysłano (np. tryb zmieniony przez właściciela od ostatniego odpytania). Dla wykonawcy
 # grupowego to porażka bez niejednoznaczności (nie ERROR — rejestr na pewno nietknięty).
@@ -494,14 +500,14 @@ class RegisterWriter:
         w odczycie samego rejestru po bloku rozdzielającym z poprawną odpowiedzią; wartość w tym
         odczycie albo wyjątek 2 tylko w drugim odczycie → `_Unconfirmed`.
 
-        Transport z `demand_fresh` (hub HA): przed odczytem żądanie słów nie starszych niż
-        `PRE_WRITE_MAX_AGE_S`. Brak świeżego stanu w terminie (`RequestTimeout`) jest ostateczny dla klucza
-        (ERROR, nic nie wysłano): żądanie przepada z tym odczytem, więc ponowienie przeczytałoby stare słowo."""
-        fresh = self._demand_fresh(w)
+        Transport z `read_fresh` (hub HA): jeden świeży odczyt (`_read_fresh`), bez ponowień pisarza."""
+        read_fresh = getattr(self.client.transport, "read_fresh", None)
+        if callable(read_fresh):
+            return await self._read_fresh(w, read_fresh)
         if not self._disambiguate:
-            return await self._read(w, final_timeout=fresh)
+            return await self._read(w)
         try:
-            first = await self._read(w, final_timeout=fresh)
+            first = await self._read(w)
         except TransportError as err:
             if not _is_illegal_address(err):
                 raise
@@ -518,29 +524,30 @@ class RegisterWriter:
             raise _Unconfirmed("pre-write reads disagree")
         return first
 
-    def _demand_fresh(self, w: RegisterWrite) -> bool:
-        """Transport z `demand_fresh` (hub HA): najbliższy odczyt słów klucza ze stanu nie starszego niż
-        `PRE_WRITE_MAX_AGE_S` (świeży czujnik — bez żądania odświeżenia). False = transport bez tej funkcji
-        (TCP, UDP, Solarman): odczyt jest ramką na magistrali, zawsze świeży."""
-        demand = getattr(self.client.transport, "demand_fresh", None)
-        if not callable(demand):
-            return False
-        demand(range(w.addr, w.addr + w.count), PRE_WRITE_MAX_AGE_S)
-        return True
+    async def _read_fresh(self, w: RegisterWrite, read_fresh) -> int:
+        """Słowa klucza ze stanów czujników nie starszych niż `PRE_WRITE_MAX_AGE_S` (transport sam prosi
+        o odświeżenie i czeka najwyżej `PRE_WRITE_REFRESH_TIMEOUT_S`). Wymaganie należy do tego wywołania —
+        równoległe odpytanie cyklu go nie zdejmie. Każdy błąd, także `RequestTimeout`, jest ostateczny dla
+        klucza (ERROR, nic nie wysłano): czekanie już było w transporcie, a ponowienie wydłużyłoby
+        zatrzymanie ponad budżet; następny cykl spróbuje znowu."""
+        words = await read_fresh(w.addr, w.count, max_age_s=PRE_WRITE_MAX_AGE_S,
+                                 timeout_s=PRE_WRITE_REFRESH_TIMEOUT_S, unit=w.unit_id)
+        if w.count == 1:
+            return words[0]
+        return join_words(list(words[:w.count]), w.word_order)
 
-    async def _read(self, w: RegisterWrite, *, final_timeout: bool = False) -> int:
+    async def _read(self, w: RegisterWrite) -> int:
         """Odczyt jednego rejestru z ograniczonym ponowieniem (tylko odczyt, nigdy zapis).
 
         Pierwsza próba z pełną liczbą prób transportu; po porażce (cisza, zerwanie, wyjątek
         Modbus ≠ 2) najwyżej `READ_RETRIES` ponowień po jednej próbie transportu, każde po
         przerwie z `read_retry_delays` — przerwa rozdziela odczyt od chwilowego zatoru modułu
         (inny klient odpytujący ten sam moduł Wi-Fi). Woła się pod zamkiem pisarza.
-        `final_timeout` (odczyt przed zapisem po `demand_fresh`): `RequestTimeout` bez ponowień — żądanie
-        świeżości przepadło z nim, ponowienie dałoby stare słowo. Ostatni błąd wychodzi do wołającego."""
+        Ostatni błąd wychodzi do wołającego."""
         try:
             return await self._read_once(w, None)
         except TransportError as err:
-            if _is_illegal_address(err) or (final_timeout and isinstance(err, RequestTimeout)):
+            if _is_illegal_address(err):
                 raise
             last = err
         for delay in self.read_retry_delays():
@@ -548,7 +555,7 @@ class RegisterWriter:
             try:
                 return await self._read_once(w, 1)
             except TransportError as err:
-                if _is_illegal_address(err) or (final_timeout and isinstance(err, RequestTimeout)):
+                if _is_illegal_address(err):
                     raise
                 last = err
         raise last

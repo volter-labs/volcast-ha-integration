@@ -504,7 +504,7 @@ async def test_untouched_registers_do_not_wait(inv, clock):
     assert await t.read(148, 3) == [100, 200, 300] and clock.sleeps == []
 
 
-# ── wymuszony świeży odczyt (`demand_fresh`) ───────────────────────────────
+# ── świeży odczyt (`read_fresh`) ────────────────────────────────────────────
 
 
 def _updates(inv: Inverter) -> list[dict]:
@@ -512,161 +512,117 @@ def _updates(inv: Inverter) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_demand_fresh_on_old_sensor_requests_one_refresh_and_reads_the_new_word(inv, clock):
+async def test_read_fresh_on_old_sensor_requests_one_refresh_and_reads_the_new_word(inv, clock):
     t = _transport(inv, clock)
     clock.advance(280.0)                            # czujnik z długim `scan_interval` — stan sprzed 280 s
     inv.bank[146] = 0xAB                            # słowo zmienione w falowniku po ostatnim odpytaniu
-    t.demand_fresh([146], max_age_s=10)
-    assert await t.read(146, 1) == [0xAB]
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]
     assert _updates(inv) == [{"entity_id": [inv.entities[146]]}]
-    assert await t.read(146, 1) == [0xAB] and len(_updates(inv)) == 1     # żądanie spełnione — bez kolejnego
+    assert t._pending == {}                         # bez stanu współdzielonego
 
 
 @pytest.mark.asyncio
-async def test_demand_fresh_on_recent_sensor_reads_without_a_refresh(inv, clock):
+async def test_read_fresh_on_recent_sensor_reads_without_a_refresh(inv, clock):
     t = _transport(inv, clock)
     clock.advance(3.0)
     inv.bank[146] = 0xAB                            # zmiana niewidoczna — 3 s mieści się w `max_age_s`
-    t.demand_fresh([146, 148], max_age_s=10)
-    assert await t.read(146, 1) == [0xFE]
-    assert await t.read(148, 1) == [100]
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xFE]
     assert _updates(inv) == [] and clock.sleeps == []
 
 
 @pytest.mark.asyncio
-async def test_demand_fresh_without_a_refresh_is_a_request_timeout(inv, clock):
-    t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=1.0)
-    inv.refresh_on_request = False
+async def test_read_fresh_refreshes_only_the_old_words_and_checks_all_at_return(inv, clock):
+    t = _transport(inv, clock)
     clock.advance(280.0)
-    t.demand_fresh([146], max_age_s=10)
-    with pytest.raises(RequestTimeout):
-        await t.read(146, 1)                       # stary stan nie jest świeżym odczytem
-    assert len(_updates(inv)) == 1
-    assert t.stats.timeouts == 1 and sum(clock.sleeps) <= 30.0 + 1.0
+    inv.refresh(148)                                # 148 świeży, 149 sprzed 280 s
+    inv.bank[149] = 7
+    assert await t.read_fresh(148, 2, max_age_s=10, timeout_s=5) == [100, 7]
+    assert _updates(inv) == [{"entity_id": [inv.entities[149]]}]
 
 
 @pytest.mark.asyncio
-async def test_demand_fresh_keeps_the_pending_entry_of_a_write(inv, clock):
+async def test_read_fresh_without_a_refresh_is_a_request_timeout_within_its_own_timeout(inv, clock):
+    t = _transport(inv, clock, readback_timeout_s=65.0, readback_poll_s=0.5)
+    inv.refresh_on_request = False
+    clock.advance(280.0)
+    start = clock.now
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    assert len(_updates(inv)) == 1
+    assert t.stats.timeouts == 1 and clock.now - start <= 5.0 + 0.5    # termin wywołania, nie odczytu zwrotnego
+    # bez śladu w stanie współdzielonym: zwykły odczyt od razu, bez żądania i czekania
+    sleeps = len(clock.sleeps)
+    assert await t.read(146, 1) == [0xFE]
+    assert len(_updates(inv)) == 1 and len(clock.sleeps) == sleeps and t._pending == {}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_plain_read_cannot_satisfy_or_cancel_a_fresh_read(inv, clock):
+    t = _transport(inv, clock, readback_poll_s=0.5)
+    inv.refresh_on_request = False
+    clock.advance(280.0)
+    inv.bank[146] = 0xAB
+    task = asyncio.ensure_future(t.read_fresh(146, 1, max_age_s=10, timeout_s=5))
+    await asyncio.sleep(0)
+    assert await t.read(146, 1) == [0xFE]          # odpytanie cyklu w trakcie: stare słowo, bez czekania
+    with pytest.raises(RequestTimeout):
+        await task                                  # świeży odczyt nadal wymaga świeżego stanu
+    inv.refresh_on_request = True
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]   # nowe wywołanie — nowa prośba
+    assert len(_updates(inv)) == 2
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_honours_a_pending_write(inv, clock):
     t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=1.0)
     inv.refresh_on_request = False
     clock.advance(20.0)
     with pytest.raises(WriteUnconfirmed):
         await t.write(146, [0xFF], function=FC_WRITE_MULTIPLE)
     entry = t._pending[146]
-    clock.advance(5.0)
-    # stan czujnika (sprzed zapisu) mieści się w 60 s — zastąpienie wpisu zapisu przepuściłoby stare słowo
-    t.demand_fresh([146], max_age_s=60)
-    assert t._pending[146] == entry                # stempel zapisu i termin bez zmian
-    with pytest.raises(RequestTimeout):
-        await t.read(146, 1)
-    assert sum(clock.sleeps) <= 30.0 - 5.0 + 1.0   # termin liczony od zapisu, nie od żądania
-
-
-@pytest.mark.asyncio
-async def test_demand_fresh_after_an_unmet_demand_asks_for_a_refresh_again(inv, clock):
-    t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=1.0)
-    inv.refresh_on_request = False
-    clock.advance(280.0)
-    t.demand_fresh([146], max_age_s=10)
-    with pytest.raises(RequestTimeout):
-        await t.read(146, 1)
-    inv.refresh_on_request = True                  # hub znów odpowiada — nowe żądanie dostaje nowy termin
-    inv.bank[146] = 0xAB
-    t.demand_fresh([146], max_age_s=10)
-    assert await t.read(146, 1) == [0xAB]
-    assert len(_updates(inv)) == 2
-
-
-@pytest.mark.asyncio
-async def test_write_after_a_demand_takes_over_the_pending_entry(inv, clock):
-    t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=1.0)
-    inv.refresh_on_request = False
-    clock.advance(280.0)
-    t.demand_fresh([146], max_age_s=600)           # stan sprzed 280 s spełnia samo żądanie…
-    with pytest.raises(WriteUnconfirmed):
-        await t.write(146, [0xFF], function=FC_WRITE_MULTIPLE)
-    entry = t._pending[146]
-    with pytest.raises(RequestTimeout):
-        await t.read(146, 1)                       # …ale nie odczyt zwrotny zapisu
-    t.demand_fresh([146], max_age_s=600)           # wpis zapisu — już nie żądania — zostaje
-    assert t._pending[146] == entry
-    with pytest.raises(RequestTimeout):
-        await t.read(146, 1)                       # przeterminowany wpis zapisu nie przepada
-    inv.refresh(146)
-    assert await t.read(146, 1) == [0xFF]
-
-
-@pytest.mark.asyncio
-async def test_unmet_demand_lapses_with_its_timed_out_read(inv, clock):
-    t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=1.0)
-    inv.refresh_on_request = False
-    clock.advance(280.0)
-    t.demand_fresh([146], max_age_s=10)
-    with pytest.raises(RequestTimeout):
-        await t.read(146, 1)
-    inv.refresh_on_request = True
-    sleeps = len(clock.sleeps)
-    # zwykły odczyt po niespełnionym żądaniu — stare, ale poprawne słowo, bez żądania i bez czekania
-    assert await t.read(146, 1) == [0xFE]
-    assert len(_updates(inv)) == 1 and len(clock.sleeps) == sleeps
-    assert t.stats.consecutive_timeouts == 0
-
-
-@pytest.mark.asyncio
-async def test_late_completing_write_takes_over_a_demand_entry(inv, clock):
-    t = _transport(inv, clock, write_timeout_s=0.05, readback_timeout_s=5.0, readback_poll_s=1.0)
-    ha = _Blocking(inv)
-    inv.hass.services.handlers[("modbus", "write_register")] = ha
-    with pytest.raises(WriteUnconfirmed):
-        await t.write(146, [0xFF], function=FC_WRITE_MULTIPLE)
-    inv.refresh(146)                                # odpytanie po przekroczeniu czasu, przed końcem wywołania
-    assert await t.read(146, 1) == [0xFE]          # wpis zapisu zdjęty przez świeży stan
     clock.advance(1.0)
-    t.demand_fresh([146], max_age_s=600)           # żądanie spełnia stan sprzed końca wywołania HA
-    clock.advance(1.0)
-    ha.release.set()
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert ha.finished
-    assert t._pending[146][0] == inv.utcnow()      # stempel końca wywołania, nie żądania
-    inv.refresh_on_request = False
+    # stan czujnika (sprzed zapisu) mieści się w 60 s — ale to słowo sprzed zapisu w toku
     with pytest.raises(RequestTimeout):
-        await t.read(146, 1)                       # stan sprzed końca zapisu nie jest odczytem zwrotnym
+        await t.read_fresh(146, 1, max_age_s=60, timeout_s=5)
+    assert t._pending[146] == entry                # wpis zapisu bez zmian
     inv.refresh(146)
-    assert await t.read(146, 1) == [0xFF]
+    assert await t.read_fresh(146, 1, max_age_s=60, timeout_s=5) == [0xFF]
 
 
 @pytest.mark.asyncio
-async def test_demand_fresh_skips_unmapped_addresses(inv, clock):
+async def test_read_fresh_of_an_unmapped_or_foreign_register_is_missing(inv, clock):
     t = _transport(inv, clock)
-    t.demand_fresh([999], max_age_s=10)
     with pytest.raises(MissingRegister):
-        await t.read(999, 1)
+        await t.read_fresh(999, 1, max_age_s=10, timeout_s=5)
+    with pytest.raises(MissingRegister):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5, unit=UNIT + 1)
     assert _updates(inv) == []
 
 
-@pytest.mark.parametrize("max_age_s", [-1, -0.5, float("nan"), float("inf"), 1e12, True, "10", None])
-def test_demand_fresh_rejects_bad_max_age(inv, clock, max_age_s):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["max_age_s", "timeout_s"])
+@pytest.mark.parametrize("bad", [-1, -0.5, float("nan"), float("inf"), True, "10", None])
+async def test_read_fresh_rejects_bad_limits(inv, clock, field, bad):
     t = _transport(inv, clock)
+    kw = {"max_age_s": 10, "timeout_s": 5, field: bad}
     with pytest.raises(ValueError):
-        t.demand_fresh([146], max_age_s=max_age_s)
-    assert t._pending == {}
-
-
-@pytest.mark.parametrize("addrs", [[146, "148"], [146.0], [True], [-1], None])
-def test_demand_fresh_rejects_bad_addresses(inv, clock, addrs):
-    t = _transport(inv, clock)
-    with pytest.raises(ValueError):
-        t.demand_fresh(addrs, max_age_s=10)
-    assert t._pending == {}                        # nic częściowo
+        await t.read_fresh(146, 1, **kw)
+    assert _updates(inv) == []
 
 
 @pytest.mark.asyncio
-async def test_demand_fresh_on_a_closed_transport_is_link_down(inv, clock):
+async def test_read_fresh_rejects_an_out_of_range_age(inv, clock):
+    t = _transport(inv, clock)
+    with pytest.raises(ValueError):
+        await t.read_fresh(146, 1, max_age_s=1e12, timeout_s=5)
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_closed_transport_is_link_down(inv, clock):
     t = _transport(inv, clock)
     await t.close()
     with pytest.raises(LinkDown):
-        t.demand_fresh([146], max_age_s=10)
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
 
 
 def test_ha_modbus_reads_without_gap_merging():
