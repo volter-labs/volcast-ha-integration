@@ -189,7 +189,9 @@ class RegisterClient:
         lost = [0.0]
         frames: list[dict] = []
         blocks: dict[int | tuple[int, int], list[int]] = {}
-        plan = read_plan(self.profile, exclude=self.unreadable)
+        # hub HA (`gapless_reads`): bez dziur — słowo dziury to czujnik, którego konfiguracja nie musi mieć
+        plan = read_plan(self.profile, exclude=self.unreadable,
+                         max_gap=0 if getattr(self.transport, "gapless_reads", False) else 16)
         if self._disambiguate:
             plan = poll_order(self.profile, plan)
         self._cycle_ages = [] if self._aged else None

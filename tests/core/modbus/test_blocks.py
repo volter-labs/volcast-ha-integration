@@ -119,3 +119,32 @@ def test_existing_profiles_plan_unchanged_by_units():
     from custom_components.volcast.core.modbus.blocks import block_unit
     for pid in ("goodwe-et", "deye-sg"):
         assert all(block_unit(b) is None and len(b) <= 3 for b in read_plan(load_builtin(pid)))
+
+
+def test_read_plan_gapless_splits_tou_block_and_drops_gap_words():
+    # hub HA (`max_gap=0`): tylko słowa kluczy — program 146 | 148–159 | 166–177, bez 147 i 160–165
+    blocks = read_plan(DEYE, max_gap=0)
+    assert [b for b in blocks if 140 <= b[0] < 180] == [(146, 1), (148, 12), (166, 12)]
+    assert (587, 2) in blocks and (590, 2) in blocks
+    cov = _covered(blocks)
+    assert not cov & {147, *range(160, 166), 589}
+    assert cov == _covered(read_plan(DEYE)) - {147, *range(160, 166), 589}
+
+
+def test_read_plan_default_gap_unchanged():
+    # TCP/Solarman: scalanie przez dziury jak dotąd
+    assert read_plan(DEYE) == read_plan(DEYE, max_gap=16)
+    assert (146, 32) in read_plan(DEYE) and (587, 5) in read_plan(DEYE)
+
+
+def test_gapless_plan_keeps_optional_semantics():
+    from custom_components.volcast.core.modbus.blocks import optional_keys, optional_plan
+    # Deye: 102/108/109/128 nadal opcjonalne i poza planem bez dziur
+    assert {b[0] for _k, b in optional_plan(DEYE)} == {102, 108, 109, 128}
+    assert not _covered(read_plan(DEYE, max_gap=0)) & {102, 108, 109, 128}
+    # GoodWe: limity w bloku planu głównego zostają w planie głównym (także bez dziur)
+    from custom_components.volcast.core.profile_schema import LIMIT_REGISTERS
+    named = {GW.raw["limits"][f] for f in LIMIT_REGISTERS if isinstance(GW.raw["limits"].get(f), str)}
+    assert named and not named & optional_keys(GW)
+    limit_words = {a for k in named for a in spec_addresses(GW.raw["read"][k])}
+    assert limit_words <= _covered(read_plan(GW)) and limit_words <= _covered(read_plan(GW, max_gap=0))

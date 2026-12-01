@@ -14,9 +14,10 @@ na ile się da, wyłącznie publicznymi cechami: encje `sensor.*` bez wpisu w re
 `hass.data` nie ma po stronie wtyczki), więc to tylko wskazówka dla użytkownika: „dodaj `unique_id`”.
 Wykrycie jest „best effort” — zmiana wewnętrzności HA daje pustą listę, nie błąd.
 
-Poll blok zawierający niezmapowany rejestr kończy się w całości błędem (patrz `ha_modbus`), a plan odczytu
-scala klucze przez dziury (do 16 słów). Dlatego „wymagane” to słowa BLOKÓW, które czytnik naprawdę woła
-(`read_plan(profile)` + `modbus.identify_reads`), nie same pola profilu: `ok` gwarantuje czytelność każdego
+Poll blok zawierający niezmapowany rejestr kończy się w całości błędem (patrz `ha_modbus`). Przez hub czytnik
+planuje bez scalania przez dziury (`gapless_reads` transportu → `read_plan(max_gap=0)`), więc „wymagane” to słowa
+BLOKÓW, które czytnik naprawdę woła (`read_plan(profile, max_gap=0)` + `modbus.identify_reads`) — same słowa
+kluczy profilu, bez dziur między nimi (np. Deye 147 i 160–165 nie są potrzebne): `ok` gwarantuje czytelność każdego
 bloku. `blocks` mówi per blok, których słów brakuje; `mapped_ranges` to bloki w pełni czytelne.
 Bloki spoza obsługi transportu (rejestry input `fc: 4`, własny `unit_id`) są zgłaszane jako nieobsługiwane.
 
@@ -107,14 +108,14 @@ class MapReport:
 
 
 def _plan(profile) -> list[tuple[int, int, int, int | None]]:
-    """Bloki odczytu, które czytnik woła: (start, liczba, fc, unit) — poll + identyfikacja."""
-    out = [(b[0], b[1], block_fc(b), block_unit(b)) for b in read_plan(profile)]
+    """Bloki odczytu, które czytnik woła przez hub: (start, liczba, fc, unit) — poll bez dziur + identyfikacja."""
+    out = [(b[0], b[1], block_fc(b), block_unit(b)) for b in read_plan(profile, max_gap=0)]
     out += [(b[0], b[1], block_fc(b), block_unit(b)) for b in profile.modbus.identify_reads]
     return out
 
 
 def required_addresses(profile) -> frozenset[int]:
-    """Słowa wszystkich bloków odczytu (poll z dziurami scalonymi przez plan + identyfikacja). Rejestry zapisu
+    """Słowa wszystkich bloków odczytu (poll bez dziur + identyfikacja). Rejestry zapisu
     są w planie (odczyt zwrotny i obraz TOU), więc nie trzeba ich dodawać osobno."""
     return frozenset(a for start, n, _fc, _u in _plan(profile) for a in range(start, start + n))
 
