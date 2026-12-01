@@ -41,7 +41,15 @@ wywołania pod jednym zamkiem, a czujnik zapisuje stan zaraz po swoim odczycie, 
 zapisu nie dostanie stempla późniejszego niż T. Odczyt nieświeżego rejestru prosi raz o odświeżenie
 (`homeassistant.update_entity`, bez czekania) i czeka do terminu `readback_timeout_s` liczonego od
 zapisu; po terminie `RequestTimeout` (odczyt zwrotny nieznany, nie sukces). Rejestry niezapisane
-czytamy od razu, bez względu na wiek.
+czytamy od razu, bez względu na wiek — chyba że wołający zażąda świeżego słowa.
+
+Wymuszony świeży odczyt: `demand_fresh(adresy, max_age_s)` (np. przed odczytem-modyfikacją-zapisem, gdy
+czujnik ma długi `scan_interval`) zakłada dla zmapowanych adresów ten sam wpis co zapis, ze stemplem
+wymaganym `teraz_utc − max_age_s` i terminem `readback_timeout_s` od żądania. Najbliższy `read` przepuszcza
+czujnik stemplowany później bez żadnego żądania, a starszy odświeża jak po zapisie (jedno `update_entity`,
+czekanie, po terminie `RequestTimeout`). Wpis po zapisie ma pierwszeństwo — żądanie go nie zmienia (stempel
+zapisu jest ostrzejszy, a termin liczony od zapisu); zapis przejmuje wpis żądania. Wpis po wcześniejszym,
+niespełnionym żądaniu zastępuje nowe żądanie (nowy termin i ponowna prośba o odświeżenie).
 
 WARUNEK mapy: wyłącznie czujniki bazowe platformy `modbus` (`sensor.*`), jeden na rejestr, które same
 czytają swój rejestr przez hub. Czujniki `slave_count`/`virtual_count` (`SlaveSensor`, encja koordynatora)
@@ -74,7 +82,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Sequence
 
 from .base import LinkDown, OnSend, RequestTimeout, Sleep, TransportError, TransportStats
@@ -444,6 +452,9 @@ class HaModbusTransport:
     """`RegisterTransport` przez hub `modbus` Home Assistanta (zapis usługą, odczyt z czujników)."""
 
     kind = HA_MODBUS_KIND
+    # odczyt to stan czujników, nie ramka — plan odczytu bez scalania bloków przez dziury (dziura = rejestr
+    # bez czujnika w mapie, czyli `MissingRegister`)
+    gapless_reads = True
 
     def __init__(self, hass: Any, cfg: HaModbusConfig, *, clock: Callable[[], float] = time.monotonic,
                  sleep: Sleep = asyncio.sleep, utcnow: Callable[[], datetime] = _utcnow,
@@ -461,6 +472,8 @@ class HaModbusTransport:
             else (lambda eid: bus_sensor_problem(hass, eid))
         # zapisy w toku: adres → (czas zapisu UTC, termin odczytu zwrotnego na zegarze monotonicznym)
         self._pending: dict[int, tuple[datetime, float]] = {}
+        # adresy, których wpis w `_pending` pochodzi z `demand_fresh` (nie z zapisu)
+        self._demanded: set[int] = set()
         # „żywość” po starcie: encja → (obiekt encji, stempel PIERWSZEGO stanu z wartością, jaki widzieliśmy);
         # rejestr czytelny dopiero przy stemplu późniejszym (patrz `_live`). `live_only=False` — tylko podgląd
         # kreatora (bez zapisu i migawki).
@@ -508,12 +521,35 @@ class HaModbusTransport:
             if now >= deadline:
                 self.stats.timeouts += 1
                 self.stats.consecutive_timeouts += 1
-                raise RequestTimeout("register sensors not refreshed after write")
+                raise RequestTimeout("register sensors not refreshed in time")
             if not refresh_asked:
                 refresh_asked = True
                 await self._request_refresh(stale)
                 continue                       # odświeżenie mogło już dojść — sprawdź przed czekaniem
             await self._sleep(min(self.cfg.readback_poll_s, deadline - now))
+
+    def demand_fresh(self, addrs: Iterable[int], max_age_s: float) -> None:
+        """Najbliższy `read` tych adresów zwraca słowa ze stanów nie starszych niż `max_age_s` (patrz docstring
+        modułu). Adres spoza mapy pomijamy (odczyt i tak da `MissingRegister`); wpis po zapisie zostaje bez zmian."""
+        self._check_open()
+        if not isinstance(max_age_s, (int, float)) or isinstance(max_age_s, bool) \
+                or not math.isfinite(max_age_s) or max_age_s < 0:
+            raise ValueError("max_age_s must be a non-negative finite number")
+        try:
+            wanted = list(addrs)
+        except TypeError:
+            raise ValueError("register addresses must be an iterable of ints") from None
+        if not all(_int(a) and 0 <= a <= _U16_MAX for a in wanted):
+            raise ValueError("register addresses must be ints in the u16 range")
+        required = self._utcnow() - timedelta(seconds=max_age_s)
+        deadline = self._clock() + self.cfg.readback_timeout_s
+        for a in wanted:
+            if a not in self._registers:
+                continue
+            if a in self._pending and a not in self._demanded:
+                continue                       # odczyt zwrotny po zapisie — ostrzejszy stempel, termin od zapisu
+            self._pending[a] = (required, deadline)
+            self._demanded.add(a)
 
     def _image(self, addrs: range) -> tuple[list[int], list[int]]:
         """(słowa, adresy jeszcze nieświeże po zapisie); brak/niepoprawna wartość — wyjątek."""
@@ -545,6 +581,7 @@ class HaModbusTransport:
             if pending is not None:
                 if _fresh(state, pending[0]):
                     del self._pending[a]       # odświeżony po zapisie — dalej zwykły odczyt
+                    self._demanded.discard(a)
                 else:
                     stale.append(a)
         if unsupported:
@@ -712,6 +749,7 @@ class HaModbusTransport:
         deadline = self._clock() + self.cfg.readback_timeout_s
         for a in range(addr, addr + count):
             self._pending[a] = (written, deadline)
+            self._demanded.discard(a)          # wpis zapisu przejmuje wpis żądania świeżości
 
     def _unit_param(self) -> str:
         fields = _schema_fields(self.hass)
