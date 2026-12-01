@@ -789,8 +789,10 @@ class DirectConnection:
 
     async def async_read_tou_fresh(self) -> DirectReading | None:
         """Hub HA: odczyt, w którym słowa zapisu sterowania (okna czasowe: programy i włącznik) pochodzą ze
-        stanów czujników nie starszych niż `TOU_FRESH_MAX_AGE_S` — czujniki programów bywają odpytywane rzadko,
-        a wiek obrazu (`at_mono`) liczy tylko telemetria. Pod `_poll_lock` (nie przeplata się z odpytywaniem):
+        stanów czujników odświeżonych tuż przed nim — czujniki programów bywają odpytywane rzadko, a wiek obrazu
+        (`at_mono`) liczy tylko telemetria. Próg `TOU_FRESH_MAX_AGE_S` dotyczy KAŻDEGO ciągłego bloku w chwili
+        jego sprawdzenia (bloki czekają równolegle), więc słowa najwcześniej gotowego bloku mają w chwili `_poll`
+        najwyżej ok. `TOU_FRESH_MAX_AGE_S + TOU_FRESH_TIMEOUT_S`; zapisane przez nas rejestry są zawsze po zapisie. Pod `_poll_lock` (nie przeplata się z odpytywaniem):
         najpierw `read_fresh` każdego ciągłego bloku tych słów (równolegle — jedno `update_entity` na blok
         nieświeżych czujników, wspólny limit `TOU_FRESH_TIMEOUT_S`), potem zwykły odczyt stanu (`_poll`):
         obraz huba to stany czujników, więc zawiera już odświeżone słowa (albo nowsze), a reszta odczytu
