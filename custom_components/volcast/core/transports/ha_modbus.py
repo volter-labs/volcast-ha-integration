@@ -48,8 +48,9 @@ czujnik ma długi `scan_interval`) zakłada dla zmapowanych adresów ten sam wpi
 wymaganym `teraz_utc − max_age_s` i terminem `readback_timeout_s` od żądania. Najbliższy `read` przepuszcza
 czujnik stemplowany później bez żadnego żądania, a starszy odświeża jak po zapisie (jedno `update_entity`,
 czekanie, po terminie `RequestTimeout`). Wpis po zapisie ma pierwszeństwo — żądanie go nie zmienia (stempel
-zapisu jest ostrzejszy, a termin liczony od zapisu); zapis przejmuje wpis żądania. Wpis po wcześniejszym,
-niespełnionym żądaniu zastępuje nowe żądanie (nowy termin i ponowna prośba o odświeżenie).
+zapisu jest ostrzejszy, a termin liczony od zapisu); zapis przejmuje wpis żądania. Niespełnione żądanie
+przepada z odczytem, który zakończył się `RequestTimeout` — następne odczyty czytają jak przed żądaniem; nowe
+żądanie zastępuje wpis wcześniejszego (nowy termin i ponowna prośba o odświeżenie).
 
 WARUNEK mapy: wyłącznie czujniki bazowe platformy `modbus` (`sensor.*`), jeden na rejestr, które same
 czytają swój rejestr przez hub. Czujniki `slave_count`/`virtual_count` (`SlaveSensor`, encja koordynatora)
@@ -521,6 +522,12 @@ class HaModbusTransport:
             if now >= deadline:
                 self.stats.timeouts += 1
                 self.stats.consecutive_timeouts += 1
+                # żądanie świeżości przepada razem z tym odczytem: następny zwykły odczyt dostaje słowo jak
+                # przed żądaniem (stare, ale poprawne); wpis po zapisie zostaje — stan zapisany nieznany
+                for a in stale:
+                    if a in self._demanded:
+                        self._demanded.discard(a)
+                        self._pending.pop(a, None)
                 raise RequestTimeout("register sensors not refreshed in time")
             if not refresh_asked:
                 refresh_asked = True
@@ -541,7 +548,10 @@ class HaModbusTransport:
             raise ValueError("register addresses must be an iterable of ints") from None
         if not all(_int(a) and 0 <= a <= _U16_MAX for a in wanted):
             raise ValueError("register addresses must be ints in the u16 range")
-        required = self._utcnow() - timedelta(seconds=max_age_s)
+        try:
+            required = self._utcnow() - timedelta(seconds=max_age_s)
+        except OverflowError:
+            raise ValueError("max_age_s out of range") from None
         deadline = self._clock() + self.cfg.readback_timeout_s
         for a in wanted:
             if a not in self._registers:
@@ -552,7 +562,7 @@ class HaModbusTransport:
             self._demanded.add(a)
 
     def _image(self, addrs: range) -> tuple[list[int], list[int]]:
-        """(słowa, adresy jeszcze nieświeże po zapisie); brak/niepoprawna wartość — wyjątek."""
+        """(słowa, adresy jeszcze nieświeże po zapisie albo żądaniu świeżości); brak/niepoprawna wartość — wyjątek."""
         words: list[int] = []
         missing: list[int] = []
         bad: list[int] = []
@@ -580,7 +590,7 @@ class HaModbusTransport:
             pending = self._pending.get(a)
             if pending is not None:
                 if _fresh(state, pending[0]):
-                    del self._pending[a]       # odświeżony po zapisie — dalej zwykły odczyt
+                    del self._pending[a]       # odświeżony po zapisie/żądaniu — dalej zwykły odczyt
                     self._demanded.discard(a)
                 else:
                     stale.append(a)

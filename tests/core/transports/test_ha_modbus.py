@@ -582,13 +582,58 @@ async def test_write_after_a_demand_takes_over_the_pending_entry(inv, clock):
     t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=1.0)
     inv.refresh_on_request = False
     clock.advance(280.0)
-    t.demand_fresh([146], max_age_s=10)
+    t.demand_fresh([146], max_age_s=600)           # stan sprzed 280 s spełnia samo żądanie…
     with pytest.raises(WriteUnconfirmed):
         await t.write(146, [0xFF], function=FC_WRITE_MULTIPLE)
     entry = t._pending[146]
-    clock.advance(1.0)
-    t.demand_fresh([146], max_age_s=10)            # wpis zapisu — już nie żądania — zostaje
+    with pytest.raises(RequestTimeout):
+        await t.read(146, 1)                       # …ale nie odczyt zwrotny zapisu
+    t.demand_fresh([146], max_age_s=600)           # wpis zapisu — już nie żądania — zostaje
     assert t._pending[146] == entry
+    with pytest.raises(RequestTimeout):
+        await t.read(146, 1)                       # przeterminowany wpis zapisu nie przepada
+    inv.refresh(146)
+    assert await t.read(146, 1) == [0xFF]
+
+
+@pytest.mark.asyncio
+async def test_unmet_demand_lapses_with_its_timed_out_read(inv, clock):
+    t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=1.0)
+    inv.refresh_on_request = False
+    clock.advance(280.0)
+    t.demand_fresh([146], max_age_s=10)
+    with pytest.raises(RequestTimeout):
+        await t.read(146, 1)
+    inv.refresh_on_request = True
+    sleeps = len(clock.sleeps)
+    # zwykły odczyt po niespełnionym żądaniu — stare, ale poprawne słowo, bez żądania i bez czekania
+    assert await t.read(146, 1) == [0xFE]
+    assert len(_updates(inv)) == 1 and len(clock.sleeps) == sleeps
+    assert t.stats.consecutive_timeouts == 0
+
+
+@pytest.mark.asyncio
+async def test_late_completing_write_takes_over_a_demand_entry(inv, clock):
+    t = _transport(inv, clock, write_timeout_s=0.05, readback_timeout_s=5.0, readback_poll_s=1.0)
+    ha = _Blocking(inv)
+    inv.hass.services.handlers[("modbus", "write_register")] = ha
+    with pytest.raises(WriteUnconfirmed):
+        await t.write(146, [0xFF], function=FC_WRITE_MULTIPLE)
+    inv.refresh(146)                                # odpytanie po przekroczeniu czasu, przed końcem wywołania
+    assert await t.read(146, 1) == [0xFE]          # wpis zapisu zdjęty przez świeży stan
+    clock.advance(1.0)
+    t.demand_fresh([146], max_age_s=600)           # żądanie spełnia stan sprzed końca wywołania HA
+    clock.advance(1.0)
+    ha.release.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert ha.finished
+    assert t._pending[146][0] == inv.utcnow()      # stempel końca wywołania, nie żądania
+    inv.refresh_on_request = False
+    with pytest.raises(RequestTimeout):
+        await t.read(146, 1)                       # stan sprzed końca zapisu nie jest odczytem zwrotnym
+    inv.refresh(146)
+    assert await t.read(146, 1) == [0xFF]
 
 
 @pytest.mark.asyncio
@@ -600,7 +645,7 @@ async def test_demand_fresh_skips_unmapped_addresses(inv, clock):
     assert _updates(inv) == []
 
 
-@pytest.mark.parametrize("max_age_s", [-1, -0.5, float("nan"), float("inf"), True, "10", None])
+@pytest.mark.parametrize("max_age_s", [-1, -0.5, float("nan"), float("inf"), 1e12, True, "10", None])
 def test_demand_fresh_rejects_bad_max_age(inv, clock, max_age_s):
     t = _transport(inv, clock)
     with pytest.raises(ValueError):
