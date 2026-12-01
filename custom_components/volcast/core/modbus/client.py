@@ -43,15 +43,16 @@
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable
 
-from ..registers import RegisterImage, decode
+from ..registers import FC_HOLDING, RegisterImage, decode
 from ..transports.base import LinkDown, ModbusException, RegisterTransport, RequestTimeout, TransportError
-from .blocks import (block_key, block_unit, make_block, optional_plan, read_kwargs, read_plan, split_block,
+from .blocks import (block_fc, block_key, block_unit, make_block, optional_plan, read_kwargs, read_plan, split_block,
                      write_addresses, write_only)
 from .identity import device_fingerprint
 from .reading import DirectReading, build_reading
@@ -63,6 +64,15 @@ OPTIONAL_POLL_S = 300.0
 OPTIONAL_MAX_AGE_S = 3600.0
 OPTIONAL_MAX_FAILURES = 3
 _DEFAULT_TIMEOUT_S = 2.0
+# Transport ze stanem czujników zamiast ramki (hub HA, `read_fresh`): tożsamość ze stanów odświeżonych na
+# to wywołanie. Czujniki tożsamości bywają odpytywane co 3600 s, a sprawdzenie jest rzadkie (start, co godzinę
+# przed sesją zapisów, po zdarzeniu łącza, przy niezgodności co 10 min) — wiek 0 = zawsze odczyt z falownika
+# (jedno `update_entity` na blok), nigdy potwierdzenie słowem sprzed zmiany urządzenia pod adresem.
+IDENTITY_FRESH_MAX_AGE_S = 0.0
+# Najdłuższe czekanie na to odświeżenie (bloki równolegle, wspólny limit) — jak odczyt przed zapisem pisarza:
+# tożsamość bywa sprawdzana tuż przed zapisem trybu neutralnego przy zatrzymaniu (budżet 10 s). Deye: 8
+# czujników, wolna bramka RS485 ok. 1,2 s. Brak świeżego stanu w czasie = tożsamość nieczytelna (None).
+IDENTITY_FRESH_TIMEOUT_S = 5.0
 
 
 def _utcnow() -> datetime:
@@ -437,15 +447,39 @@ class RegisterClient:
         """Odcisk urządzenia z rejestrów identyfikacyjnych; None = nieczytelne albo nierozpoznane."""
         if not self._salt:
             raise ValueError("identity needs the installation salt")
+        read_fresh = getattr(self.transport, "read_fresh", None)
         blocks: dict[int | tuple[int, int], list[int]] = {}
-        for block in self.profile.modbus.identify_reads:
-            try:
-                blocks[block_key(block)] = await self.read_block(*block)
-            except TransportError:
+        if callable(read_fresh):
+            fresh = await self._identity_fresh(read_fresh)
+            if fresh is None:
                 return None
+            blocks = fresh
+        else:
+            for block in self.profile.modbus.identify_reads:
+                try:
+                    blocks[block_key(block)] = await self.read_block(*block)
+                except TransportError:
+                    return None
         image = RegisterImage.from_blocks(blocks)
         self._note_device_type(image)
         return device_fingerprint(self._salt, self.profile, image)
+
+    async def _identity_fresh(self, read_fresh) -> dict | None:
+        """Hub HA: każdy blok tożsamości przez `read_fresh` (równolegle, wspólny limit
+        `IDENTITY_FRESH_TIMEOUT_S`). None = któryś blok bez świeżego stanu w czasie, bez czujnika albo
+        spoza rejestrów holding (hub ich nie czyta) — jak nieudany odczyt, bez słów ze starego stanu."""
+        reads = self.profile.modbus.identify_reads
+        if any(block_fc(b) != FC_HOLDING for b in reads):
+            return None
+        results = await asyncio.gather(
+            *(read_fresh(b[0], b[1], max_age_s=IDENTITY_FRESH_MAX_AGE_S, timeout_s=IDENTITY_FRESH_TIMEOUT_S,
+                         unit=block_unit(b)) for b in reads), return_exceptions=True)
+        for r in results:
+            if isinstance(r, BaseException) and not isinstance(r, TransportError):
+                raise r                                # anulowanie i błędy programu — jak przy zwykłym odczycie
+        if any(isinstance(r, BaseException) for r in results):
+            return None
+        return {block_key(b): list(r) for b, r in zip(reads, results)}
 
 
 def _known_keys(block) -> list:

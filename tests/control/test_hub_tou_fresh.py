@@ -181,8 +181,13 @@ async def test_failed_program_refresh_blocks_the_write(make_hass, issues):
     try:
         await _owned(h)
 
-        async def ignore(_data):                            # hub nie odpytuje czujników na żądanie
-            return None
+        update = h.hass.services.handlers[("homeassistant", "update_entity")]
+        programs = {h.hub.entities[a] for a in h.hub.entities if _tou(a)}
+
+        async def ignore(data):                             # hub nie odpytuje czujników programów na żądanie
+            if programs & set(data["entity_id"]):
+                return None
+            return await update(data)                       # tożsamość (co godzinę) odświeża się jak zwykle
         h.hass.services.handlers[("homeassistant", "update_entity")] = ignore
         await _new_plan(h)
         n = len(h.service_writes())
