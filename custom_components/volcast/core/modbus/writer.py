@@ -6,7 +6,8 @@ Odczyt przed zapisem (ramka FC 3 — na GoodWe UDP dwie — bez kosztu NVM) pozw
 od „ustawił inaczej”. Odmowa (DENIED) to WYŁĄCZNIE prawdziwa odmowa urządzenia: ramka zapisu
 poszła, urządzenie odpowiedziało, a rejestr został bez zmian. Wszystko, co nie wysłało zapisu
 (nieudany odczyt przed zapisem, adres spoza profilu), to ERROR — chwilowa awaria nie może
-zostać zapamiętana jako odmowa (rdzeń wstrzymuje ponowienie odmówionej prośby).
+zostać zapamiętana jako odmowa (rdzeń wstrzymuje ponowienie odmówionej prośby). Taki ERROR ma postać
+`NOT_SENT` (równy ERROR): sekwencje i pamięć nie traktują go jak zapisu, który mógł dojść.
 
 „Odczyt” w tabeli to odczyt PO ponowieniach: każdy odczyt (przed zapisem i zwrotny), który
 nie dostał odpowiedzi (cisza, zerwanie, wyjątek Modbus ≠ 2), jest ponawiany najwyżej
@@ -38,7 +39,7 @@ nie wysłano. Wyjątek 2 na bloku to nie werdykt o rejestrze — odczyt wraca do
 | echo                      | odczyt zwrotny                 | wynik |
 |---------------------------|--------------------------------|-------|
 | —  (odczyt przed: wyjątek 2, na UDP potwierdzony) | —    | UNSUPPORTED (nic nie wysłano, bez ponowień) |
-| —  (odczyt przed: brak / niezgodny) | —                    | ERROR (nic nie wysłano) |
+| —  (odczyt przed: brak / niezgodny) | —                    | ERROR (nic nie wysłano: `NOT_SENT`) |
 | wyjątek 2                 | —                              | UNSUPPORTED |
 | dowolne                   | = zamówiona                    | OK |
 | dowolne                   | brak                           | ERROR |
@@ -104,7 +105,7 @@ from ..registers import RegisterError, RegisterWrite, join_words, write_layout, 
 from ..transports.base import ModbusException, TransportError
 from ..transports.modbus_frames import FC_WRITE_MULTIPLE
 from ..transports.stream import StreamTransport
-from ..write_sequence import DENIED, ERROR, OK, OK_ADJUSTED, UNSUPPORTED, AdjustedOutcome
+from ..write_sequence import DENIED, ERROR, NOT_SENT, OK, OK_ADJUSTED, UNSUPPORTED, AdjustedOutcome
 from .blocks import make_block
 from .client import RegisterClient
 from .views import key_views, needs_disambiguation, pick_view, prev_read_count, separator_blocks
@@ -263,6 +264,7 @@ class RegisterWriter:
         self._rb_seen = False
         self._rb_read: int | None = None
         self._rb_expected: int | None = None          # słowo faktycznie wysłane (po scaleniu bitów)
+        self._attempted = False                       # w tym wywołaniu poszła (albo mogła pójść) ramka zapisu
         self.profile = profile
         # Wyjątek 2 w odpowiedzi na ZAPIS (odczyt rejestru działa): bez potwierdzenia nie jest werdyktem.
         # Pierwszy raz rozstrzyga odczyt zwrotny (nietknięty → DENIED, zapisany → OK), dopiero powtórka
@@ -311,15 +313,22 @@ class RegisterWriter:
             async with self._lock:
                 self._budgeted = budgeted              # pod zamkiem pisarza — jeden zapis naraz
                 self._rb_seen, self._rb_read, self._rb_expected = False, None, None
+                self._attempted = False
                 out = await self._write(w, skip_equal=skip_equal, only_from=only_from)
                 if out in (OK, OK_ADJUSTED):
                     self._illegal_once.discard(w.key)
                 self._report(w, out)
-                return out
+                return self._unsent(out)
         except Exception as err:  # noqa: BLE001 — pisarz nie rzuca; zapis niepewny
             _LOGGER.warning("direct write of %s failed: %s", w.key, type(err).__name__)
             self._report(w, ERROR)             # tylko po wysłanej ramce (`_rb_seen`); sam wynik się nie zmienia
-            return ERROR
+            return self._unsent(ERROR)
+
+    def _unsent(self, out: str) -> str:
+        """ERROR, zanim ramka zapisu w ogóle poszła do transportu → `NOT_SENT` (równy ERROR): rejestr na pewno
+        nietknięty, więc to ani wynik niepewny, ani odmowa. Próba wysłania (także zakończona błędem łącza)
+        zostawia zwykły ERROR — zapis mógł dojść."""
+        return NOT_SENT if out == ERROR and not self._attempted else out
 
     async def _write(self, w: RegisterWrite, *, skip_equal: bool = False,
                      only_from: Collection[int] | None = None) -> str:
@@ -404,6 +413,7 @@ class RegisterWriter:
         return self._judge(w, before, back)
 
     async def _send(self, w: RegisterWrite) -> str:
+        self._attempted = True                 # od tej chwili zapis mógł dojść (ERROR = wynik niepewny)
         gate = self._may_resend is not None and self._budgeted     # powrót do bazy — bez bramki budżetu
         extra = {"may_resend": lambda: self._resend_ok(w.key)} if gate else {}
         if w.unit_id is not None:

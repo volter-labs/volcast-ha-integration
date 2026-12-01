@@ -1098,7 +1098,9 @@ def commit(decision: CycleDecision, report: WriteReport, memory: ControlMemory, 
         memory.denied.pop(key, None)
     if decision.target_kind == "direct":
         amb = getattr(report, "ambiguous", None)
-        definite = set(report.failed) - set(report.failed if amb is None else amb)
+        # ERROR bez ramki (`not_sent`) nie jest odmową urządzenia — rejestr nietknięty
+        definite = set(report.failed) - set(report.failed if amb is None else amb) \
+            - set(getattr(report, "not_sent", ()))
         for key in definite:
             if key in decision.flat and key in decision.device:
                 note_denied(memory, key, decision.flat[key], decision.device[key], now_mono)

@@ -37,6 +37,23 @@ class AdjustedOutcome(str):
         return obj
 
 
+class NotSentOutcome(str):
+    """Wynik ERROR, przy którym ramka zapisu NA PEWNO nie poszła (nieudany odczyt przed zapisem, zapis spoza
+    profilu): równy ERROR (każde `== ERROR` działa jak dotąd), ale rejestr jest nietknięty — to ani wynik
+    niepewny (zapis mógł dojść), ani odmowa urządzenia. Sekwencje trzymają taki klucz poza `ambiguous`
+    i listą ramek, a pamięć — poza odmowami."""
+
+    def __new__(cls) -> "NotSentOutcome":
+        return super().__new__(cls, ERROR)
+
+
+NOT_SENT = NotSentOutcome()
+
+
+def is_not_sent(outcome: object) -> bool:
+    return isinstance(outcome, NotSentOutcome)
+
+
 class _Keyed(Protocol):
     key: str
 
@@ -58,6 +75,8 @@ class WriteReport:
     actual: dict[str, float | str] = field(default_factory=dict)
     # klucze poza trybem wstrzymane po nieudanym wcześniejszym zapisie (włączenie przełącznika)
     held: list[str] = field(default_factory=list)
+    # nieudane bez wysłanej ramki (`NOT_SENT`, podzbiór `failed`): rejestr nietknięty, nie odmowa
+    not_sent: list[str] = field(default_factory=list)
 
 
 OnException = Callable[[str, BaseException], None]
@@ -146,6 +165,8 @@ def _account(rep: WriteReport, key: str, outcome: str, param_failed: bool) -> bo
         rep.unsupported.append(key)
     else:
         rep.failed.append(key)
+        if is_not_sent(outcome) and key not in rep.not_sent:
+            rep.not_sent.append(key)
         if key != "mode":
             return True
     return param_failed

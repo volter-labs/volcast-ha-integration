@@ -238,6 +238,7 @@ def _merge_report(rep: GroupReport, part: GroupReport) -> None:
     rep.actual.update(part.actual)
     rep.held += [k for k in part.held if k not in rep.held]
     rep.ambiguous += [k for k in part.ambiguous if k not in rep.ambiguous]
+    rep.not_sent += [k for k in part.not_sent if k not in rep.not_sent]
     rep.restored += part.restored
     rep.restore_failed += part.restore_failed
     rep.restore_held += part.restore_held
@@ -2286,6 +2287,7 @@ class VolcastExecutor:
         rep.failed += first.failed
         rep.unsupported += first.unsupported
         rep.ambiguous += first.ambiguous
+        rep.not_sent += first.not_sent
         rep.errors.update(first.errors)
         pre = [w for w in decision.writes if w.key != "mode" and w.key not in _POWER_KEYS]
         steps = (pre, [w for w in decision.writes if w.key == "mode"], None)

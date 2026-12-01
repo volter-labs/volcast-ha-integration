@@ -15,7 +15,7 @@ from custom_components.volcast.core.profile import load_builtin
 from custom_components.volcast.core.registers import RegisterWrite
 from custom_components.volcast.core.transports.base import RequestTimeout
 from custom_components.volcast.core.transports.ha_modbus import HaModbusConfig, HaModbusTransport
-from custom_components.volcast.core.write_sequence import ERROR, OK
+from custom_components.volcast.core.write_sequence import ERROR, OK, is_not_sent
 from tests.core.transports.helpers import FakeClock
 from tests.core.transports.test_ha_modbus import Inverter
 
@@ -209,3 +209,44 @@ async def test_transport_without_demand_fresh_still_retries_a_timed_out_pre_read
     assert not hasattr(t, "demand_fresh")
     assert await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1)) == OK
     assert t.writes == [(GC2, [0b11])] and len(writer_sleeps) == 1
+
+
+# ── ERROR bez ramki (`NOT_SENT`) a ERROR po ramce ──
+
+
+@pytest.mark.asyncio
+async def test_no_fresh_word_is_not_sent(clock, writer_sleeps):
+    inv, w = _hub(clock)
+    inv.refresh_on_request = False
+    clock.advance(280.0)
+    out = await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1))
+    assert is_not_sent(out) and out == ERROR
+
+
+@pytest.mark.asyncio
+async def test_write_outside_the_profile_is_not_sent(clock, writer_sleeps):
+    inv, w = _hub(clock)
+    out = await w.async_write(RegisterWrite("tou.2.grid_charge", GC2 + 1, 1))     # adres innego programu
+    assert is_not_sent(out) and inv.hass.services.writes() == []
+
+
+@pytest.mark.asyncio
+async def test_error_after_a_frame_stays_ambiguous(clock, writer_sleeps):
+    inv, w = _hub(clock, readback_timeout_s=30.0, readback_poll_s=1.0)
+    clock.advance(3.0)                              # świeży czujnik — odczyt przed zapisem bez odświeżenia
+    inv.refresh_on_request = False                  # odczyt zwrotny bez odświeżenia → nieznany
+    out = await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1))
+    assert out == ERROR and not is_not_sent(out)
+    assert [d["address"] for d in inv.hass.services.writes()] == [GC2]
+
+
+@pytest.mark.asyncio
+async def test_writer_exception_after_a_frame_is_plain_error(clock, writer_sleeps, monkeypatch):
+    inv, w = _hub(clock)
+    clock.advance(3.0)
+
+    async def boom(_w):
+        raise RuntimeError("read-back crashed")
+    monkeypatch.setattr(w, "_read_back", boom)
+    out = await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1))
+    assert out == ERROR and not is_not_sent(out)
