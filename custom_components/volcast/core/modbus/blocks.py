@@ -24,7 +24,7 @@ plan z domyślnym `max_gap` — plan bez dziur (`read_plan(max_gap=0)`) pomija t
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+from typing import Any, Collection, Iterable, Mapping
 
 from ..profile_schema import LIMIT_REGISTERS
 from ..registers import FC_HOLDING, FC_INPUT
@@ -159,6 +159,16 @@ def write_addresses(profile) -> frozenset[int]:
     if "tou_enable" in write:
         out.add(write["tou_enable"]["addr"])
     return frozenset(out)
+
+
+def write_only(block: Block, words: Collection[int]) -> bool:
+    """Blok holding z adresu połączenia złożony WYŁĄCZNIE ze słów zapisu sterowania (`words` =
+    `write_addresses`, np. program TOU i włącznik). Taki blok nie liczy wieku obrazu huba (`image_at_mono`):
+    nastawy zmienia tylko zapis, a ich czujniki mogą być odpytywane rzadko. Blok input albo z własnym adresem
+    urządzenia — nigdy (ostrożnie: liczy wiek)."""
+    if block_fc(block) != FC_HOLDING or block_unit(block) is not None:
+        return False
+    return all(a in words for a in range(block[0], block[0] + block[1]))
 
 
 def _key_runs(profile, fc: int = FC_HOLDING, unit: int | None = None, **kw) -> list[tuple[int, int]]:

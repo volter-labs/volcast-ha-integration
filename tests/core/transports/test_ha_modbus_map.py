@@ -267,3 +267,45 @@ def test_map_without_gap_sensors_is_ok(profile, required):
     assert not required & {102, 108, 109, 128}
     assert set(rep.optional_missing) == {"battery_capacity_kwh", "bms_charge_current_max_a",
                                          "bms_discharge_current_max_a", "grid_charge_current_max_a"}
+
+
+def _scan_sensor(addr, scan):
+    return SimpleNamespace(_hub=SimpleNamespace(name="deye_hub"), _device_address=1, _address=addr,
+                           _input_type="holding", _count=1, _scan_interval=scan, _data_type="uint16", _swap=None,
+                           _scale=1, _offset=0, _precision=0, _min_value=None, _max_value=None, _nan_value=None,
+                           _zero_suppress=None)
+
+
+def test_staleness_window_counts_only_telemetry_sensors(profile, required):
+    # program TOU 300 s, tożsamość 3600 s, nadmiarowy 147 (stary szablon) co 30 s, telemetria 30 s → 30 s
+    from custom_components.volcast.core.modbus.blocks import write_addresses
+    program = write_addresses(profile)
+    identity = {a for b in profile.modbus.identify_reads for a in range(b[0], b[0] + b[1])}
+    assert program <= required and identity <= required
+    reg, comp = full_registry(required), Component()
+    for a in sorted(required):
+        comp.ents[f"sensor.r{a}"] = _scan_sensor(a, 300 if a in program else 3600 if a in identity else 30)
+    reg.add("sensor.r147", f"{UNIQUE_ID_PREFIX}147")
+    comp.ents["sensor.r147"] = _scan_sensor(147, 30)
+    rep = build_register_map(make_hass(reg, comp), profile, device=("deye_hub", 1), sensor_check=lambda e: None)
+    assert rep.ok and rep.max_scan_s == 30
+
+
+def test_leftover_sensor_never_widens_the_staleness_window(profile, required):
+    # czujnik spoza wymaganych (np. 589 ze starszego szablonu) odpytywany rzadko nie poszerza okna
+    reg, comp = full_registry(required), Component()
+    for a in sorted(required):
+        comp.ents[f"sensor.r{a}"] = _scan_sensor(a, 30)
+    for a in (147, 160, 589):
+        reg.add(f"sensor.r{a}", f"{UNIQUE_ID_PREFIX}{a}")
+        comp.ents[f"sensor.r{a}"] = _scan_sensor(a, 900)
+    rep = build_register_map(make_hass(reg, comp), profile, device=("deye_hub", 1), sensor_check=lambda e: None)
+    assert rep.ok and rep.max_scan_s == 30
+
+
+def test_slow_telemetry_sensor_still_widens_the_staleness_window(profile, required):
+    reg, comp = full_registry(required), Component()
+    for a in sorted(required):
+        comp.ents[f"sensor.r{a}"] = _scan_sensor(a, 90 if a == 588 else 30)
+    rep = build_register_map(make_hass(reg, comp), profile, device=("deye_hub", 1), sensor_check=lambda e: None)
+    assert rep.ok and rep.max_scan_s == 90
