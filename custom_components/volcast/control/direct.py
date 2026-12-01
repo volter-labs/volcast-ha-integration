@@ -26,6 +26,8 @@ Warstwa HA robi wyłącznie I/O i cykl życia; decyzje są w rdzeniu (`core/`).
   blok odczytu w całości zmapowany) — inaczej odmowa `ha_modbus_map` z ponowieniem (czujniki mogą dojść
   później, np. po starcie HA). Obcy zapis usługą na naszym hubie i urządzeniu (`transport.conflict`) to
   kolizja od razu, bez progu monitora. Bez relokatora (nie ma adresu do szukania).
+  Czujniki programów TOU bywają odpytywane rzadko (wiek obrazu liczy tylko telemetria) — przed zapisem planu
+  okien czasowych i przed powrotem do programów właściciela wykonawca bierze `async_read_tou_fresh`.
 
 Logi: wyłącznie nazwy klas błędów i liczniki — nigdy host, port, numer seryjny, numer loggera ani nazwa huba.
 """
@@ -52,7 +54,7 @@ from ..core.control.conflict import (CONFLICT_DOMAINS, MODBUS_DOMAIN, MODBUS_WRI
                                     static_conflicts)
 from ..core.discovery.known import HOST_KEYS
 from ..core.discovery.relocate import FP_SERIAL
-from ..core.modbus.blocks import make_block, write_addresses
+from ..core.modbus.blocks import make_block, plan_blocks, write_addresses
 from ..core.modbus.client import RegisterClient
 from ..core.modbus.reading import DirectReading
 from ..core.transports.base import (
@@ -82,12 +84,18 @@ TIMEOUT_STREAK = 3
 _RECONNECT_CREDIT_MAX = 3
 RESOLVE_TIMEOUT_S = 2.0
 FRESH_WAIT_S = 10.0                 # powrót czeka na odpytywanie w toku najwyżej tyle
+TOU_FRESH_MAX_AGE_S = 10.0          # hub: słowa programów przed zapisem planu/powrotem — nie starsze niż tyle
+# hub: odświeżenie słów programów (update_entity) — najwyżej tyle. Hub odpytuje ~25 czujników programów po jednym;
+# wolna bramka RS485 (np. 150 ms przerwy między zapytaniami) potrzebuje ok. 5 s — 2× zapasu. Z czekaniem na
+# odpytywanie w toku (`fresh_wait_s`) cykl wykonawcy wydłuża się najwyżej o ok. 20 s (< `EXECUTOR_INTERVAL_S`).
+TOU_FRESH_TIMEOUT_S = 10.0
 HUB_MAP = "ha_modbus_map"           # odmowa: mapa czujników huba nie pokrywa bloków odczytu profilu
 HUB_WRITER_ISSUE = "ha_modbus_write_entity"  # zgłoszenie: encje zapisu `modbus` na naszych rejestrach
 HUB_SERVICE_WRITE = "modbus_service_write"   # przyczyna kolizji: obce wywołanie usługi zapisu na naszym hubie
 HUB_DEFAULT_SCAN_S = 60.0           # odpytywanie czujników huba, gdy nie da się go ustalić
 _ISSUE_LIST_MAX = 16                # najwyżej tyle pozycji w opisie zgłoszenia (Naprawy)
 _FP_HEX = frozenset("0123456789abcdef")
+_U16_WORDS = 125                    # najdłuższy blok jednego odczytu (limit Modbus FC3)
 
 Resolver = Callable[[str], Awaitable[Iterable[str] | None]]
 
@@ -774,21 +782,71 @@ class DirectConnection:
             return None
         try:
             if not fresh(self.reading) and not self._stopped:
-                # Osobne zadanie: zatrzymanie połączenia anuluje odczyt, nigdy zadanie wołającego (wykonawcy).
-                task = asyncio.get_running_loop().create_task(self._poll())
-                self._poll_task = task
-                try:
-                    await asyncio.wait({task})
-                except asyncio.CancelledError:
-                    task.cancel()
-                    raise
-                finally:
-                    self._poll_task = None
-                if not task.cancelled() and task.exception() is not None:
-                    _LOGGER.debug("Volcast direct fresh read failed: %s", type(task.exception()).__name__)
+                await self._poll_in_task()
         finally:
             self._poll_lock.release()
         return self.reading if fresh(self.reading) else None
+
+    async def async_read_tou_fresh(self) -> DirectReading | None:
+        """Hub HA: odczyt, w którym słowa zapisu sterowania (okna czasowe: programy i włącznik) pochodzą ze
+        stanów czujników nie starszych niż `TOU_FRESH_MAX_AGE_S` — czujniki programów bywają odpytywane rzadko,
+        a wiek obrazu (`at_mono`) liczy tylko telemetria. Pod `_poll_lock` (nie przeplata się z odpytywaniem):
+        najpierw `read_fresh` każdego ciągłego bloku tych słów (równolegle — jedno `update_entity` na blok
+        nieświeżych czujników, wspólny limit `TOU_FRESH_TIMEOUT_S`), potem zwykły odczyt stanu (`_poll`):
+        obraz huba to stany czujników, więc zawiera już odświeżone słowa (albo nowsze), a reszta odczytu
+        (tożsamość, telemetria) przechodzi te same sprawdzenia co odpytywanie.
+
+        None = nie hub, połączenie nieczynne, odpytywanie w toku dłużej niż `fresh_wait_s`, słowa nieodświeżone
+        w czasie albo odczyt stanu nieudany — wołający nie decyduje wtedy o zapisie programów."""
+        if not self.hub_mode or self._stopped or self._refused is not None or self.client is None:
+            return None
+        read_fresh = getattr(self.client.transport, "read_fresh", None)
+        if not callable(read_fresh):
+            return None
+        runs = plan_blocks(write_addresses(self.profile), max_count=_U16_WORDS, max_gap=0)
+        if not runs:
+            return None
+        try:
+            await asyncio.wait_for(self._poll_lock.acquire(), self.fresh_wait_s)
+        except asyncio.TimeoutError:
+            return None
+        try:
+            if self._stopped or self.client is None:
+                return None
+            results = await asyncio.gather(
+                *(read_fresh(addr, n, max_age_s=TOU_FRESH_MAX_AGE_S, timeout_s=TOU_FRESH_TIMEOUT_S)
+                  for addr, n in runs), return_exceptions=True)
+            failed = [r for r in results if isinstance(r, BaseException)]
+            if failed:
+                for err in failed:
+                    if isinstance(err, asyncio.CancelledError):
+                        raise err
+                _LOGGER.debug("Volcast direct program refresh failed: %s", type(failed[0]).__name__)
+                return None
+            before = self.reading
+            if self._stopped:
+                return None
+            await self._poll_in_task()
+            reading = self.reading
+            # `_poll` zostawia poprzedni odczyt przy błędzie — tylko NOWY odczyt niesie odświeżone słowa
+            return reading if reading is not None and reading is not before else None
+        finally:
+            self._poll_lock.release()
+
+    async def _poll_in_task(self) -> None:
+        """`_poll` w osobnym zadaniu: zatrzymanie połączenia anuluje odczyt, nigdy zadanie wołającego
+        (wykonawcy). Wołający trzyma `_poll_lock`."""
+        task = asyncio.get_running_loop().create_task(self._poll())
+        self._poll_task = task
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        finally:
+            self._poll_task = None
+        if not task.cancelled() and task.exception() is not None:
+            _LOGGER.debug("Volcast direct fresh read failed: %s", type(task.exception()).__name__)
 
     async def _poll(self) -> DirectReading | None:
         now = self._clock()
