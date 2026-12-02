@@ -220,10 +220,15 @@ class WriteBudget:
     dlatego zegar ścienny — i dlatego odporność na jego skoki: wpis późniejszy niż
     `now + 5 min` jest przycinany do `now` (skok do przodu nie wyłącza budżetu, a zapisany
     znacznik „z przyszłości" nie blokuje zapisów na lata); cofnięty zegar niczego nie kasuje.
-    Klucze to klucze płaskie (`mode`, `tou.3.soc`); `total` liczy wszystkie razem.
+    Klucze to klucze płaskie (`mode`, `tou.3.soc`); `total` liczy wszystkie razem. `per_key` liczy
+    per REJESTR (`registers`: klucz → rejestr z profilu): klucze tego samego rejestru (włącznik
+    `tou_enable` i słowo powrotu `tou_word`) dzielą jeden licznik. Klucz spoza mapy liczy się sam.
+    Wpisy przechowują klucze (zapis trwały bez zmian), rejestr wynika z mapy przy liczeniu — stare
+    wpisy liczą się do swojego rejestru od razu po wczytaniu.
     """
 
-    def __init__(self, per_key: int, total: int, window_s: float = 86400.0) -> None:
+    def __init__(self, per_key: int, total: int, window_s: float = 86400.0, *,
+                 registers: Mapping[str, Any] | None = None) -> None:
         for name, v in (("per_key", per_key), ("total", total)):
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise ValueError(f"{name} musi być dodatnią liczbą całkowitą")
@@ -233,6 +238,7 @@ class WriteBudget:
         self.per_key = per_key
         self.total = total
         self.window_s = float(window_s)
+        self.registers: Mapping[str, Any] = dict(registers or {})
         self._entries: deque[tuple[str, float]] = deque(maxlen=total + _EXTRA_ENTRIES)
         self._last_now: float | None = None
         self._warned = False
@@ -243,7 +249,8 @@ class WriteBudget:
         b = getattr(profile, "nvm_budget", None)
         if b is None:
             return None
-        return cls(per_key=b.per_key, total=b.total, window_s=b.window_s)
+        return cls(per_key=b.per_key, total=b.total, window_s=b.window_s,
+                   registers=getattr(b, "registers", None))
 
     def _normalize(self, now_wall: float) -> None:
         self._last_now = now_wall
@@ -274,13 +281,45 @@ class WriteBudget:
         wysyłka zapisu po ciszy: żaden zapis nie został odmówiony)."""
         return bool(self._full((key,), now_wall))
 
-    def _full(self, keys: Iterable[str], now_wall: float) -> set[str]:
+    def fits(self, frames: Mapping[Any, int], now_wall: float) -> set:
+        """Czy budżet mieści JESZCZE wszystkie `frames` naraz (klucz zapisu albo adres rejestru → liczba
+        ramek; klucze jednego rejestru sumują się). Wynik: klucze `frames` (z ramkami > 0), których rejestr
+        przekroczyłby `per_key` — albo wszystkie, gdy suma przekroczyłaby `total`. Niepusty wynik = odmowa
+        zapisu (flaga `hit`, jak `exhausted`); `exhausted(keys)` to `fits` po jednej ramce na klucz."""
+        for k, n in frames.items():
+            if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                raise ValueError(f"liczba ramek {k!r} musi być nieujemną liczbą całkowitą")
+        wanted = {k: n for k, n in frames.items() if n}
+        per = self._per_register(now_wall)
+        need: dict[Any, int] = {}
+        for k, n in wanted.items():
+            r = self._register(k)
+            need[r] = need.get(r, 0) + n
+        if len(self._entries) + sum(wanted.values()) > self.total:
+            out = set(wanted)
+        else:
+            out = {k for k in wanted if per.get(self._register(k), 0) + need[self._register(k)] > self.per_key}
+        if out:
+            self.hit = True
+        return out
+
+    def _per_register(self, now_wall: float) -> dict[Any, int]:
         self._normalize(now_wall)
-        per: dict[str, int] = {}
+        per: dict[Any, int] = {}
         for k, _ in self._entries:
-            per[k] = per.get(k, 0) + 1
+            r = self._register(k)
+            per[r] = per.get(r, 0) + 1
+        return per
+
+    def _full(self, keys: Iterable[str], now_wall: float) -> set[str]:
+        per = self._per_register(now_wall)
         full = len(self._entries) >= self.total
-        return {k for k in keys if full or per.get(k, 0) >= self.per_key}
+        return {k for k in keys if full or per.get(self._register(k), 0) >= self.per_key}
+
+    def _register(self, key: str) -> Any:
+        """Licznik `per_key` klucza: rejestr z mapy profilu (adres to liczba, klucz to tekst — bez
+        kolizji), klucz bez adresu — on sam; adres rejestru (spoza mapy) to on sam."""
+        return self.registers.get(key, key)
 
     def note(self, key: str, now_wall: float) -> None:
         """Jedna wysłana ramka zapisu (także ponowiona i cofająca)."""
@@ -301,8 +340,8 @@ class WriteBudget:
 
     @classmethod
     def from_list(cls, raw: Any, per_key: int, total: int, window_s: float, *,
-                  now_wall: float) -> "WriteBudget":
-        b = cls(per_key=per_key, total=total, window_s=window_s)
+                  now_wall: float, registers: Mapping[str, Any] | None = None) -> "WriteBudget":
+        b = cls(per_key=per_key, total=total, window_s=window_s, registers=registers)
         entries: list[tuple[str, float]] = []
         for item in raw if isinstance(raw, list) else ():
             if not isinstance(item, (list, tuple)) or len(item) != 2:

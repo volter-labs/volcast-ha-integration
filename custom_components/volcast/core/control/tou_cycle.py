@@ -9,6 +9,8 @@ włącznik OFF → programy → włącznik ON na końcu.
 Zasady oszczędzania harmonogramu właściciela i pamięci nieulotnej:
 * pole wstrzymane (interwał I-6, budżet NVM, pamięć prawdziwej odmowy) = ŻADNEJ sekwencji —
   harmonogram nie jest wyłączany na darmo, a programy w falowniku jadą dalej;
+* budżet NVM sprawdzany dla CAŁEJ sekwencji plus rezerwy na powrót do programów właściciela
+  (`_budget_blocked`, notatki `nvm_budget` + `nvm_budget_reserve`), nie ramka po ramce;
 * przepisanie działającego harmonogramu najwyżej raz na `REWRITE_INTERVAL_S`, chyba że zmiana
   idzie w stronę bezpieczną (zdjęcie ładowania z sieci, mniejsza moc);
 * OFF jest w sekwencji zawsze, gdy zmieniają się programy — stan włącznika rozstrzyga świeży
@@ -20,8 +22,10 @@ Czysta decyzja; każdy wyjątek = decyzja `error` bez zapisów (fail-closed).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from datetime import datetime, tzinfo
+from typing import Any, Mapping
 
 from ..engines.time_window import compress
 from ..guards import GuardContext, GuardResult, apply_guards, temperature_ok
@@ -31,7 +35,7 @@ from ..slot import effective_action
 from .cycle import (
     BLOCKED, DRY_RUN, ERROR, IDLE, WRITE, ControlMemory, _adjusted_reached, _denied_again, _gate_reason,
     note_denied, same_value)
-from .tou_writes import ENABLE, TouReport
+from .tou_writes import ENABLE, TOU_WORD, TouReport, tou_restore_cost
 
 EN_KEY = "tou_enabled"                     # włącznik w widoku urządzenia i w pamięci (1.0 / 0.0)
 REWRITE_INTERVAL_S = 3600.0
@@ -68,16 +72,19 @@ class TouDecision:
 
 
 def decide_tou_cycle(*, profile, schedule, now_utc: datetime, now_mono: float, tz: tzinfo, tele, limits,
-                     reading, gates, memory: ControlMemory, owner_word: int | None) -> TouDecision:
+                     reading, gates, memory: ControlMemory, owner_word: int | None,
+                     snapshot: Mapping[str, Any] | None = None) -> TouDecision:
+    """`snapshot` — migawka programów właściciela (rezerwa budżetu na powrót liczona dokładnie);
+    None = górna granica kosztu powrotu (`tou_restore_cost`)."""
     try:
         return _decide(profile, schedule, now_utc, now_mono, tz, tele, limits, reading, gates, memory,
-                       owner_word)
+                       owner_word, snapshot)
     except Exception as err:  # noqa: BLE001 — każdy błąd decyzji = brak zapisów
         return TouDecision(ERROR, f"exception:{type(err).__name__}")
 
 
 def _decide(profile, schedule, now_utc, now_mono, tz, tele, limits, reading, gates, memory,
-            owner_word) -> TouDecision:
+            owner_word, snapshot) -> TouDecision:
     if gates.control_mode != "direct":
         return TouDecision(IDLE, "no_mode_chosen")
     if profile.control_model != "time_window":
@@ -143,14 +150,18 @@ def _decide(profile, schedule, now_utc, now_mono, tz, tele, limits, reading, gat
         held.add(ENABLE)                        # ponowne włączenie po wyłączeniu z zewnątrz: po I-6
         notes.append("I-6")
     if memory.budget is not None:
-        blocked = memory.budget.exhausted(changed | {ENABLE}, now_utc.timestamp())
+        blocked = _budget_blocked(memory.budget, now_utc, profile, reading, word, changed, programs, snapshot)
         if blocked:
             held |= blocked
             notes.append("nvm_budget")
+            if changed:
+                notes.append("nvm_budget_reserve")
     if held:
         if safety:
             # Przepisania w stronę bezpieczną nie da się zrobić w całości: harmonogram OFF (samokonsumpcja),
             # poza interwałem, pamięcią odmowy i budżetem; zostaje OFF do udanego pełnego przepisania.
+            # Świadomy wyjątek od rezerwy budżetu: ta jedna ramka OFF idzie poza budżetem NVM (limit
+            # `SAFETY_OFF_CAP` na dobę) — działający harmonogram robi więcej niż plan.
             return _safety_off(word, profile, gates, memory, now_mono, notes, flat, common)
         # Sekwencja przerwana w połowie zostawiłaby harmonogram wyłączony — nic nie idzie.
         return TouDecision(IDLE, "held", flat=flat, notes=tuple(notes), pre_held=tuple(sorted(held)), **common)
@@ -158,17 +169,64 @@ def _decide(profile, schedule, now_utc, now_mono, tz, tele, limits, reading, gat
             and memory.tou_rewrite_at is not None and 0.0 <= now_mono - memory.tou_rewrite_at < REWRITE_INTERVAL_S:
         notes.append("tou_rewrite_interval")
         return TouDecision(IDLE, "held", flat=flat, notes=tuple(notes), **common)
+    writes = _sequence(word, changed, programs, profile, reading.image)
+    reason = _gate_reason(gates, memory, now_mono)
+    status = WRITE if reason is None else DRY_RUN
+    return TouDecision(status, reason or "ok", writes=writes, flat=flat, notes=tuple(notes), **common)
+
+
+def _sequence(word: int, changed: set[str], programs, profile, image) -> list[RegisterWrite]:
+    """OFF → zmienione pola programów → ON (samo ON, gdy programy się nie zmieniają)."""
     writes: list[RegisterWrite] = []
     after = word
     if changed:
         off = encode_tou_enable(False, word, profile)
         writes.append(off)
         after = off.value
-        writes.extend(encode_writes(Params(tou=programs), profile, keys=changed, current=reading.image))
+        writes.extend(encode_writes(Params(tou=programs), profile, keys=changed, current=image))
     writes.append(encode_tou_enable(True, after, profile))
-    reason = _gate_reason(gates, memory, now_mono)
-    status = WRITE if reason is None else DRY_RUN
-    return TouDecision(status, reason or "ok", writes=writes, flat=flat, notes=tuple(notes), **common)
+    return writes
+
+
+_FIELD_ATTR = {"start": "start_min"}
+
+
+def _programs_after(device, planned, changed: set[str]):
+    """Programy w urządzeniu po sekwencji: zmienione pola z planu, reszta (w tolerancji) z odczytu.
+    None = odczyt i plan o różnej liczbie programów (koszt powrotu wtedy z górnej granicy)."""
+    if len(device) != len(planned):
+        return None
+    out = list(device)
+    for key in changed:
+        _, idx, name = key.split(".")
+        i, attr = int(idx) - 1, _FIELD_ATTR.get(name, name)
+        out[i] = replace(out[i], **{attr: getattr(planned[i], attr)})
+    return tuple(out)
+
+
+def _budget_blocked(budget, now_utc, profile, reading, word: int, changed: set[str], programs,
+                    snapshot) -> set[str]:
+    """Pola wstrzymane przez budżet NVM (puste = sekwencja może ruszyć).
+
+    Przepisanie programów wyłącza harmonogram, więc rusza tylko, gdy budżet mieści CAŁĄ sekwencję
+    (OFF + zmienione pola + ON, ramki per rejestr tak, jak je wyśle koder — bity jednego słowa flag to
+    osobne ramki tego samego rejestru) ORAZ rezerwę na powrót do programów właściciela zaraz po niej
+    (`tou_restore_cost`: OFF + pola różne od migawki + surowe słowo; bez migawki górna granica). Dzięki
+    rezerwie ramka ON kończąca sekwencję i ramki powrotu mieszczą się w limicie w normalnym biegu.
+
+    Samo ponowne włączenie (harmonogram wyłączony z zewnątrz, programy zgodne): 1 ramka włącznika, BEZ
+    rezerwy powrotu — wstrzymanie zostawiłoby harmonogram OFF (plan niewykonany), a powrót i tak nie
+    zależy od tej ramki poza jednym OFF; przy wyczerpanym rejestrze włącznika wstrzymane jak dotąd."""
+    writes = _sequence(word, changed, programs, profile, reading.image)
+    need = Counter(w.key for w in writes)
+    if changed:
+        after = _programs_after(reading.programs, programs, changed)
+        snap = snapshot if after is not None else None
+        need += tou_restore_cost(profile, snap, after if after is not None else programs, writes[-1].value,
+                                 reading.image)
+    blocked = budget.fits(need, now_utc.timestamp())
+    # `tou_word` (słowo powrotu) to rejestr włącznika: wstrzymany jest włącznik sekwencji
+    return {ENABLE if k == TOU_WORD else k for k in blocked}
 
 
 def _field(key: str) -> str:

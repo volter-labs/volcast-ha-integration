@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Schreibbudget von Volcast für den Wechselrichter aufgebraucht",
-      "description": "Volcast hat das Tageslimit für Einstellungsänderungen am Wechselrichter erreicht, weitere Änderungen warten daher vorerst. Falls der Wechselrichter im erzwungenen Laden oder Entladen war, setzt Volcast ihn in den Normalmodus zurück, statt ihn weiterlaufen zu lassen. Das schützt den Speicher des Wechselrichters; lade die Diagnose herunter, falls es erneut passiert."
+      "description": "Volcast ist nahe am Tageslimit für Einstellungsänderungen am Wechselrichter oder hat es erreicht (oder das Restbudget reicht nicht für ein vollständiges Neuschreiben samt Wiederherstellung), weitere Änderungen warten daher vorerst. Falls der Wechselrichter im erzwungenen Laden oder Entladen war, setzt Volcast ihn in den Normalmodus zurück, statt ihn weiterlaufen zu lassen. Das schützt den Speicher des Wechselrichters; lade die Diagnose herunter, falls es erneut passiert."
     },
     "tou_snapshot_lost": {
       "title": "Volcast hat die gespeicherte Kopie deines Wechselrichter-Zeitplans verloren",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "Der Wechselrichter-Zeitplan von Volcast braucht Aufmerksamkeit",
       "description": "Volcast musste den Zeitplan (Time-of-Use) des Wechselrichters heute aus Sicherheitsgründen mehrfach ausschalten und hat sein Tageslimit dafür erreicht. Der Zeitplan bleibt, wie er jetzt ist. Prüfe die Zeitprogramme des Wechselrichters und ob eine andere App sie ändert; lade die Diagnose herunter, falls es erneut passiert."
+    },
+    "tou_control_stale": {
+      "title": "Wechselrichter-Zeitplan von Volcast nicht lesbar",
+      "description": "Volcast kann die Sensoren der Zeitfenster-Programme des Wechselrichters seit einiger Zeit nicht lesen und kann dem Plan daher nicht folgen. Prüfen Sie den Modbus-Hub und die Abfrageintervalle der Sensoren gemäß der Vorlage und warten Sie dann den nächsten Zyklus ab; dieser Hinweis verschwindet, sobald die Programme wieder lesbar sind."
+    },
+    "tou_schedule_left_off": {
+      "title": "Wechselrichter-Zeitplan von Volcast nicht wiederhergestellt",
+      "description": "Seit über 30 Minuten bleibt der Zeitfenster-Zeitplan des Wechselrichters nach einer Schutzabschaltung aus, oder die Rückkehr zu Ihren eigenen Zeitfenster-Programmen ist nicht abgeschlossen (zum Beispiel nachdem die Volcast-Steuerung ausgeschaltet wurde). Der Wechselrichter arbeitet möglicherweise im Eigenverbrauch oder noch mit den Programmen von Volcast. Volcast versucht es in jedem Zyklus erneut; dieser Hinweis verschwindet, sobald der Zeitplan wieder eingeschaltet ist oder Ihre Programme wiederhergestellt sind. Bleibt er bestehen, prüfen Sie die Zeitfenster-Programme des Wechselrichters und ob eine andere App sie ändert."
     },
     "control_record_dropped": {
       "title": "Volcast konnte den Wechselrichter nicht auf die vorherigen Einstellungen zurücksetzen",

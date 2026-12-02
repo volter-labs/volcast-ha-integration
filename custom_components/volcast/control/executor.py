@@ -196,6 +196,13 @@ _DEFAULT_RESERVE = 10.0
 _FETCH_SAVE_S = 15 * 60
 # Nazwy klas decyzji z blokadą budżetu NVM (zgłoszenie w Naprawach).
 _BUDGET_NOTES = ("nvm_budget", "nvm_budget_restore_ineffective")
+# Odczyt programów okien czasowych nie działa: zgłoszenie po tylu kolejnych cyklach ORAZ tylu sekundach
+# (dłuższy z warunków), przy otwartych bramkach.
+_TOU_STALE_REASONS = frozenset({"tou_unreadable", "tou_refresh_failed"})
+_TOU_STALE_CYCLES = 3
+_TOU_STALE_S = 15 * 60.0
+# Harmonogram wyłączony z naszej przyczyny (bezpiecznik albo niedokończony powrót) dłużej niż to.
+_TOU_LEFT_OFF_S = 30 * 60.0
 # Nastawa niedostępna dłużej niż tyle jest nieobsługiwana (Naprawy, możliwości dla chmury);
 # krótsze braki (restart integracji falownika) tylko pomijamy w cyklu.
 _UNSUPPORTED_AFTER_S = 600.0
@@ -379,6 +386,15 @@ class VolcastExecutor:
         self._budget_issue_open = False
         self._snapshot_issue_open = False
         self._safety_cap_issue_open = False
+        self._tou_stale_cycles = 0                     # kolejne cykle bez odczytu programów
+        self._tou_stale_since: float | None = None     # zegar monotoniczny pierwszego z nich
+        self._tou_stale_issue_open = False
+        # NASZA ramka wyłączyła harmonogram (`_tou_off_ours`, trwały czas w `ControlState.tou_off_at`)
+        self._tou_off_since: float | None = None       # od kiedy harmonogram jest wyłączony z naszej przyczyny
+        self._tou_off_seed = True                      # pierwszy pomiar po starcie liczy od zapisanego czasu
+        self._tou_handback_failing = False             # powrót przy oddaniu sterowania nie doszedł (ponowienie)
+        self._tou_restore_owner_switch = False         # przy powrocie włącznik harmonogramu jest właściciela
+        self._tou_off_issue_open = False
         self._mode_issue_open = False                  # tryb bezpośredni: rejestr trybu niedostępny
         self._abandoned = False                        # zatrzymanie porzuciło resztę zapisów cyklu
         self._stop_deadline: float | None = None       # koniec budżetu zatrzymania (zegar monotoniczny)
@@ -737,7 +753,7 @@ class VolcastExecutor:
         if memory.budget is not None and self._state.nvm_log:
             b = memory.budget
             memory.budget = WriteBudget.from_list(self._state.nvm_log, b.per_key, b.total, b.window_s,
-                                                  now_wall=self._now_wall())
+                                                  now_wall=self._now_wall(), registers=b.registers)
         if self._direct is not None:
             memory.unsupported |= self._direct.unsupported_seed()
             self._direct.bind_budget(memory.budget, now_wall=self._now_wall)
@@ -757,6 +773,11 @@ class VolcastExecutor:
         ir.async_delete_issue(self._hass, DOMAIN, f"control_error_{self._entry.entry_id}")
         if self._direct is not None:
             self._conflict_issue_open = self._budget_issue_open = self._safety_cap_issue_open = False
+            self._tou_stale_issue_open = self._tou_off_issue_open = False
+            # Znacznik `tou_off_at` zostaje w rekordzie: po ponownym starcie zegar zgłoszenia liczy dalej.
+            self._tou_stale_cycles, self._tou_stale_since, self._tou_off_since = 0, None, None
+            ir.async_delete_issue(self._hass, DOMAIN, self._tou_stale_issue_id)
+            ir.async_delete_issue(self._hass, DOMAIN, self._tou_off_issue_id)
             self._mode_issue_open = False
             ir.async_delete_issue(self._hass, DOMAIN, self._mode_issue_id)
             ir.async_delete_issue(self._hass, DOMAIN, self._safety_cap_issue_id)
@@ -1587,6 +1608,7 @@ class VolcastExecutor:
             if not self._state.owned:
                 self._verify_restore = False
                 self._handback_pending = False
+            self._check_handback_left_off()
             await self._persist_budget()
             return
         if self._withdrawn:
@@ -1612,10 +1634,12 @@ class VolcastExecutor:
                     await self._restore(rd)              # obce sterowanie: oddanie w tym samym cyklu
                     if not self._state.owned:
                         self._handback_pending = False
+                    self._check_handback_left_off()
                     await self._persist_budget()
                     return
             if self._tou_restore_pending:
                 await self._tou_restore_after_failure()
+                self._check_tou_left_off(self._gates_open())
                 await self._persist_budget()
                 return
         # Próba: decyzja liczona tak, jakby wybrano tryb bezpośredni, ale zawsze bez zapisu.
@@ -1901,6 +1925,8 @@ class VolcastExecutor:
                 _LOGGER.info("Volcast control: %s was %s (our last value), now %s", key,
                              memory.last_written.get(key), value)
                 memory.last_written[key] = value          # wartość właściciela = punkt odniesienia
+                if key == EN_KEY:
+                    self._tou_off_ours = False            # włącznik jest teraz właściciela
                 self._drift_values.pop(key, None)
                 self._owner_held[key] = planned
                 self._pause_for_foreign(key, None, value)
@@ -1963,7 +1989,90 @@ class VolcastExecutor:
         elif self._safety_cap_issue_open and live and not capped:
             self._safety_cap_issue_open = False
             ir.async_delete_issue(self._hass, DOMAIN, self._safety_cap_issue_id)
+        self._note_tou_health(getattr(decision, "reason", None), live)
+        self._check_tou_left_off(live)
         await self._persist_budget()
+
+    def _note_tou_health(self, reason: str | None, live: bool) -> None:
+        """Brak odczytu programów przez ≥ 3 kolejne cykle i ≥ 15 min (dłuższy z warunków) przy żywym
+        sterowaniu = zgłoszenie; znika po pierwszym cyklu z odczytem albo przy zamkniętych bramkach."""
+        now = self._clock()
+        if live and reason in _TOU_STALE_REASONS:
+            if self._tou_stale_since is None:
+                self._tou_stale_since = now
+            self._tou_stale_cycles += 1
+            if (not self._tou_stale_issue_open and self._tou_stale_cycles >= _TOU_STALE_CYCLES
+                    and now - self._tou_stale_since >= _TOU_STALE_S):
+                self._tou_stale_issue_open = True
+                _LOGGER.warning("Volcast direct control: the inverter time-of-use programs cannot be read — "
+                                "the plan cannot be followed")
+                self._create_issue(self._tou_stale_issue_id, "tou_control_stale")
+            return
+        self._tou_stale_cycles, self._tou_stale_since = 0, None
+        if self._tou_stale_issue_open:
+            self._tou_stale_issue_open = False
+            ir.async_delete_issue(self._hass, DOMAIN, self._tou_stale_issue_id)
+
+    @property
+    def _tou_off_ours(self) -> bool:
+        """Nasza ramka wyłączyła harmonogram, a włączenie (albo programy właściciela) jeszcze nie doszło."""
+        return self._state.tou_off_at is not None
+
+    @_tou_off_ours.setter
+    def _tou_off_ours(self, value: bool) -> None:
+        # Czas pierwszej ramki OFF epizodu (zegar ścienny — przeżywa restart); zapis rekordu robi wołający.
+        if not value:
+            self._state.tou_off_at = None
+        elif self._state.tou_off_at is None:
+            self._state.tou_off_at = self._utcnow().isoformat()
+
+    def _tou_off_elapsed(self) -> float:
+        """Sekundy od zapisanej ramki OFF (zegar ścienny); brak albo czas z przyszłości = 0."""
+        try:
+            at = datetime.fromisoformat(self._state.tou_off_at) if self._state.tou_off_at else None
+            return max(0.0, (self._utcnow() - at).total_seconds()) if at is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _check_handback_left_off(self) -> None:
+        """Powrót przy oddaniu sterowania (zgoda albo przełącznik wyłączone, zmiana trybu, profil wycofany): bramki
+        są zwykle zamknięte, więc niedokończony powrót liczy się bez nich. Włącznik przejęty przez właściciela przy
+        powrocie jest jego — wtedy nie zgłaszamy. Flagę niedokończonego powrotu ustawia tylko `_restore_tou`
+        (okna czasowe), więc inne modele sterowania nigdy nie zgłaszają tędy."""
+        stuck = self._state.owned and self._tou_handback_failing and not self._tou_restore_owner_switch
+        self._check_tou_left_off(self._gates_open(), handback=stuck)
+
+    def _tou_off_by_us(self) -> bool:
+        """Harmonogram wyłączony z naszej przyczyny: nasza ramka OFF (wyłączenie bezpieczeństwa) czeka na udane
+        przepisanie albo powrót do programów właściciela trwa. Wartość włącznika w pamięci zapisów nie dowodzi
+        niczego — po przejęciu niesie wartość właściciela."""
+        return bool((self._tou_off_ours and self._state.owned) or self._tou_restore_pending)
+
+    def _check_tou_left_off(self, live: bool, *, handback: bool = False) -> None:
+        now = self._clock()
+        seed, self._tou_off_seed = self._tou_off_seed, False
+        if (live and self._tou_off_by_us()) or handback:
+            if self._tou_off_since is None:
+                # Pierwszy pomiar po starcie: od zapisanej ramki OFF (restart nie zeruje 30 min).
+                self._tou_off_since = now - (self._tou_off_elapsed() if seed and self._tou_off_ours else 0.0)
+            if not self._tou_off_issue_open and now - self._tou_off_since > _TOU_LEFT_OFF_S:
+                self._tou_off_issue_open = True
+                _LOGGER.warning("Volcast direct control: the time-of-use schedule has stayed off after a "
+                                "protective switch-off, or the return to the owner's programs has not finished")
+                self._create_issue(self._tou_off_issue_id, "tou_schedule_left_off")
+            return
+        self._tou_off_since = None
+        if self._tou_off_issue_open:
+            self._tou_off_issue_open = False
+            ir.async_delete_issue(self._hass, DOMAIN, self._tou_off_issue_id)
+
+    @property
+    def _tou_stale_issue_id(self) -> str:
+        return f"tou_control_stale_{self._entry.entry_id}"
+
+    @property
+    def _tou_off_issue_id(self) -> str:
+        return f"tou_schedule_left_off_{self._entry.entry_id}"
 
     @property
     def _safety_cap_issue_id(self) -> str:
@@ -2017,7 +2126,7 @@ class VolcastExecutor:
                              now_mono=now_mono,
                              tz=self._tz(), tele=tele, limits=Limits(rated_power_w=float(self._rated_power() or 0.0)),
                              reading=rd.source, gates=gates, memory=self._memory,
-                             owner_word=snap["tou_word"] if snap else None)
+                             owner_word=snap["tou_word"] if snap else None, snapshot=snap)
         self._forget_changed(d.flat)
         d = self._tou_without_owner_held(d, rd.source, gates, now_mono)
         return d, self._gate_write(d)
@@ -2066,11 +2175,16 @@ class VolcastExecutor:
             # właściciela (i nie oddałby ich) — jak przy migawce: żadnej ramki.
             d = replace(d, status=ERROR, reason="store_failed")
         if d.status == WRITE:
+            off_at = self._state.tou_off_at
             report = await async_run_tou_writes(d.writes, self._writer.async_write, pre_held=d.pre_held,
                                                 on_exception=self._log_write_exception)
             end = self._clock()                     # po końcu sekwencji — odczyt z jej trakcie jest nieświeży
             self._end_direct_writes()
             commit_tou(d, report, self._memory, end, now_wall=None)   # ramki liczy `on_send` pisarza
+            if "tou_safety_off" in d.notes and report.frames:
+                self._tou_off_ours = True          # nasza ramka wyłączyła harmonogram (do udanego ON)
+            elif report.enable_written:
+                self._tou_off_ours = False
             for key in report.ambiguous:
                 # Nieznany wynik zapisu pola: bez odniesienia (ani rozjazdu, ani powrotu warunkowego — powrót
                 # bezwarunkowy), dopóki następny zapis albo powrót tego pola go nie ustali. Trwała kopia też.
@@ -2078,6 +2192,7 @@ class VolcastExecutor:
             self.last_tou_report = report
             changed = self._note_written([*report.written, *report.ambiguous])
             changed = self._sync_tou_written() or changed
+            changed = changed or self._state.tou_off_at != off_at     # znacznik ramki OFF przeżywa restart
             if report.restore_needed:
                 _LOGGER.warning("Volcast control: time-of-use rewrite interrupted — restoring the owner's programs")
                 self._tou_restore_pending = True
@@ -2177,6 +2292,9 @@ class VolcastExecutor:
         done = report is not None and self._tou_restore_complete(report)
         if done:
             self._tou_restore_pending = False
+            if self._tou_off_ours:
+                self._tou_off_ours = False
+                await self._async_save("control state")
         if record_decision:
             self._finish(CycleDecision(RESTORE if done else ERROR,
                                        "tou_owner_programs" if done else "restore_failed"))
@@ -2197,6 +2315,7 @@ class VolcastExecutor:
         reading = rd.source
         if reading is None:
             return None
+        off_at = self._state.tou_off_at
         reserve, rated = self._tou_restore_params()
         try:
             writes = tou_restore_writes(self._profile, self._state.tou_snapshot, reading, soc_reserve=reserve,
@@ -2214,10 +2333,14 @@ class VolcastExecutor:
             taken |= set(skips)
         else:
             self._note_restore_skips({})
+        self._tou_restore_owner_switch = EN_KEY in taken
         if EN_KEY in taken:
             taken |= {ENABLE, TOU_WORD}
+            self._tou_off_ours = False             # włącznik jest właściciela, nie nasze wyłączenie
         writes = [w for w in writes if w.key not in taken]
         if not writes:
+            if self._state.tou_off_at != off_at:
+                await self._async_save("control state")
             return TouReport()
         # Powrót idzie i bez zapisu: nieaktualne odniesienie wskazuje tu tylko wartości, które powrót nadpisuje.
         await self._async_unpin_tou(writes)
@@ -2225,7 +2348,7 @@ class VolcastExecutor:
         end = self._clock()
         self._end_direct_writes()
         self._record_tou_restore(report, end)
-        if self._sync_tou_written():
+        if self._sync_tou_written() or self._state.tou_off_at != off_at:
             await self._async_save("control state")
         return report
 
@@ -2300,8 +2423,11 @@ class VolcastExecutor:
                 memory.uncertain.discard(key)
             elif key == ENABLE:
                 memory.last_written[EN_KEY] = 0.0
+                self._tou_off_ours = True          # OFF powrotu: harmonogram wyłączony przez nas do słowa właściciela
             elif key == TOU_WORD and snap is not None:
                 memory.last_written[EN_KEY] = 1.0 if int(snap["tou_word"]) & ebit else 0.0
+        if TOU_WORD in report.written:
+            self._tou_off_ours = False             # słowo właściciela (albo bazowe) doszło: włącznik nie jest nasz
         for key in report.ambiguous:
             k = EN_KEY if key in (ENABLE, TOU_WORD) else key
             memory.last_written.pop(k, None)
@@ -2943,6 +3069,7 @@ class VolcastExecutor:
 
     async def _release_ownership(self) -> None:
         self._state.owned = False
+        self._tou_off_ours = False
         self._state.last_mode = None
         self._state.snapshot = {}
         self._state.owner = {}
@@ -2973,6 +3100,7 @@ class VolcastExecutor:
             failed = () if report is None else tuple(dict.fromkeys([*report.failed, *report.held,
                                                                      *report.unsupported]))
             self.last_decision = CycleDecision(ERROR, "restore_failed")
+            self._tou_handback_failing = True
             if failed != self._restore_failed:
                 _LOGGER.warning("Volcast control: return to the owner's time-of-use programs incomplete "
                                 "(not applied: %s) — retrying every cycle", list(failed))
@@ -2980,6 +3108,7 @@ class VolcastExecutor:
             self._count(self.last_decision)
             return
         self._restore_failed = None
+        self._tou_handback_failing = False
         self._tou_restore_pending = False
         await self._release_ownership()
         self.last_decision = CycleDecision(RESTORE, "baseline")

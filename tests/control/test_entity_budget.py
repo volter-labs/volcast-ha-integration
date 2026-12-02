@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 
-from custom_components.volcast.control.store import ControlStore
+from custom_components.volcast.control.store import ControlState, ControlStore
+from custom_components.volcast.core.control.select import ProfileChoice
+from custom_components.volcast.core.profile import load_builtin
 
-from .ha_fakes import GOODWE_ENTITIES as E
+from .ha_fakes import GOODWE_ENTITIES as E, NOW
 from .test_executor import make, ready
 
 
@@ -65,3 +67,20 @@ def test_budget_survives_restart_and_blocks_writes_in_entity_mode(monkeypatch):
     assert ex2._memory.budget.counts(_wall(ex2))["power_w"] == ex2._memory.budget.per_key
     assert "nvm_budget" in (ex2.last_decision.notes or ())
     assert not any(c[2]["entity_id"] == E["power_w"] for c in h.services.calls)
+
+
+def test_restored_budget_counts_enable_and_restore_word_per_register():
+    """Po restarcie budżet z magazynu (wpisy z kluczami `tou_enable`/`tou_word`) liczy oba klucze do
+    jednego licznika rejestru włącznika — mapa rejestrów profilu przeżywa odtworzenie budżetu."""
+    deye = ProfileChoice(load_builtin("deye-sg"), None, "SUN-10K-SG04LP3-EU")
+    h, _ = make(choice=deye, options={})
+    store = ControlStore(h, "e1")
+    t0 = NOW.timestamp()
+    log = [[k, t0 - 3600.0 + i] for i in range(24) for k in ("tou_enable", "tou_word")]
+    asyncio.run(store.async_save(ControlState(nvm_log=log)))
+    _, ex = make(h, choice=deye, options={}, store=store)
+    asyncio.run(ex.async_start())
+    budget = ex._memory.budget
+    assert budget.counts(_wall(ex)) == {"tou_enable": 24, "tou_word": 24}       # odtworzony, per klucz
+    assert budget.would_exceed("tou_enable", _wall(ex)) and budget.would_exceed("tou_word", _wall(ex))
+    assert not budget.would_exceed("tou.1.soc", _wall(ex))

@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -67,6 +67,9 @@ class NvmBudget:
     window_s: float
     per_key: int
     total: int
+    # klucz zapisu → rejestr (adres; `(unit_id, adres)` przy własnym `unit_id` klucza): `per_key`
+    # liczy ramki per rejestr. Dane pochodne z `$.write`, nie konfiguracja budżetu — poza porównaniem.
+    registers: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}), compare=False)
 
 
 @dataclass(frozen=True)
@@ -179,7 +182,7 @@ def profile_from_dict(raw: dict, *, origin: str = ORIGIN_FEED) -> Profile:
         power_tolerance_w=float(tou.get("power_tolerance_w", 0)),
         tou_field_order=tuple(tou.get("field_order", ())),
         modbus=_modbus_spec(raw["modbus"]),
-        nvm_budget=_nvm_budget(wp.get("nvm_budget")),
+        nvm_budget=_nvm_budget(wp.get("nvm_budget"), raw.get("write") or {}),
         readback_settle_s=float(wp.get("readback_settle_s", DEFAULT_READBACK_SETTLE_S)),
         work_mode=_work_mode(raw.get("work_mode")),
         power_by_direction=wp.get("power_by_direction", False),
@@ -261,10 +264,36 @@ def _modbus_spec(m: Mapping[str, Any]) -> ModbusSpec:
     )
 
 
-def _nvm_budget(b: Mapping[str, Any] | None) -> NvmBudget | None:
+def _nvm_budget(b: Mapping[str, Any] | None, write: Mapping[str, Any]) -> NvmBudget | None:
     if b is None:
         return None
-    return NvmBudget(window_s=float(b["window_h"]) * 3600.0, per_key=b["per_key"], total=b["total"])
+    return NvmBudget(window_s=float(b["window_h"]) * 3600.0, per_key=b["per_key"], total=b["total"],
+                     registers=_write_registers(write))
+
+
+def _write_registers(write: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Klucz zapisu → rejestr, dokładnie jak adresuje go pisarz (`expected_address`,
+    `expected_layout`): pola programów `tou.<i>.<pole>` = adres pola + i − 1 (bity jednego słowa
+    flag dzielą rejestr); włącznik `tou_enable` i `tou_word` (powrót surowego słowa) = ten sam
+    rejestr — oba, jak pola programów, zawsze na adres połączenia. Pozostałe klucze: adres, a przy
+    własnym `unit_id` w profilu `(unit_id, adres)` — pisarz wysyła wtedy na ten adres urządzenia."""
+    out: dict[str, Any] = {}
+    for key, spec in write.items():
+        if not isinstance(spec, Mapping):
+            continue
+        if key == "tou_program":
+            for name, f in spec.items():
+                if isinstance(f, Mapping) and isinstance(f.get("addr"), int):
+                    for i in range(1, spec["count"] + 1):
+                        out[f"tou.{i}.{name}"] = f["addr"] + i - 1
+            continue
+        addr = spec.get("addr")
+        if not isinstance(addr, int):
+            continue
+        out[key] = addr if key == "tou_enable" or "unit_id" not in spec else (spec["unit_id"], addr)
+    if "tou_enable" in out:
+        out["tou_word"] = out["tou_enable"]
+    return MappingProxyType(out)
 
 
 def writes_allowed(profile) -> bool:

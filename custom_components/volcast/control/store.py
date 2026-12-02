@@ -29,6 +29,12 @@ po każdym cyklu z ramkami (budżet NVM, `nvm_log`) — nieaktualne odniesienie 
 w tamtej wersji (przyjęte, bez znacznika wersji). Pola przed sekwencją zapisów są z odniesienia usuwane i zapisane;
 nieudany zapis = sekwencja nie rusza (`executor._async_unpin_tou`).
 
+`tou_off_at` — okna czasowe: czas (ISO UTC ze strefą), w którym NASZA ramka wyłączyła harmonogram (wyłączenie
+bezpieczeństwa albo OFF powrotu), a włączenie ani programy właściciela jeszcze nie doszły. Zegar zgłoszenia
+„harmonogram wyłączony” przeżywa restart (po nim nie ma nowej ramki OFF — harmonogram już jest wyłączony).
+Brak pola albo zły kształt = brak znacznika; tylko przy własności. Wersja bez pola czyta rekord po nazwach i gubi
+klucz przy zapisie — po ponownej aktualizacji z niej znacznik zaczyna się od następnej ramki OFF.
+
 `verification` — rekord drabiny weryfikacji urządzenia (`core/control/ladder.py`, `Ladder.to_record`);
 zły kształt → pusty (drabina rusza od nowa) + ostrzeżenie. `plan_only` — tryb „tylko plan” (wybór
 własnego sterownika): bez zapisów i bez ponownych napraw o konflikcie. `conflict_ack` — pary
@@ -100,6 +106,7 @@ class ControlState:
     last_mode: str | None = None
     plan_fetched_at: str | None = None
     tou_written: dict | None = None
+    tou_off_at: str | None = None
 
 
 def _tou_written(raw) -> dict | None:
@@ -228,7 +235,8 @@ class ControlStore:
             trusted_profile=trusted if isinstance(trusted := raw.get("trusted_profile"), dict) else None,
             last_mode=last_mode if owner and isinstance(last_mode, str) and last_mode else None,
             plan_fetched_at=_aware_iso(raw.get("plan_fetched_at")),
-            tou_written=_tou_written(raw.get("tou_written")) if b("owned", False) else None)
+            tou_written=_tou_written(raw.get("tou_written")) if b("owned", False) else None,
+            tou_off_at=_aware_iso(raw.get("tou_off_at")) if b("owned", False) else None)
 
     async def async_save(self, state: ControlState) -> None:
         data = asdict(state)
@@ -236,6 +244,8 @@ class ControlStore:
             data.pop("trusted_profile", None)      # bez kopii (profil z pakietu) — rekord jak dotąd
         if data.get("tou_written") is None:
             data.pop("tou_written", None)          # bez własności okien czasowych — rekord jak dotąd
+        if data.get("tou_off_at") is None:
+            data.pop("tou_off_at", None)           # harmonogram nie wyłączony przez nas — rekord jak dotąd
         mode_uid = data["owner"].pop("mode_uid", None)
         if mode_uid:
             data[_OWNER_MODE_UID] = mode_uid

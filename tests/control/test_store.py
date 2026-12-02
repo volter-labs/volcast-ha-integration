@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 
 from custom_components.volcast.control.store import ControlState, ControlStore
 
@@ -187,3 +188,31 @@ def test_tou_written_roundtrip_legacy_and_bad_entries():
     assert asyncio.run(st.async_load()).tou_written is None
     asyncio.run(st._store.async_save({"owned": False, "tou_written": {"tou.1.soc": 20}}))
     assert asyncio.run(st.async_load()).tou_written is None      # bez własności nie ma odniesienia
+
+
+def test_tou_off_marker_roundtrip_legacy_and_bad_values():
+    st = ControlStore(object(), "e1")
+    at = "2026-09-23T04:00:30+00:00"
+    asyncio.run(st.async_save(ControlState(owned=True, tou_off_at=at)))
+    assert asyncio.run(st.async_load()).tou_off_at == at
+    asyncio.run(st.async_save(ControlState(owned=True)))
+    assert "tou_off_at" not in st._store._data                   # bez znacznika — rekord jak dotąd
+    asyncio.run(st._store.async_save({"owned": True}))
+    assert asyncio.run(st.async_load()).tou_off_at is None       # poprzednia wersja: brak pola = bez znacznika
+    for bad in (123, "wczoraj", "2026-09-23T04:00:30", "", True, [at]):
+        asyncio.run(st._store.async_save({"owned": True, "tou_off_at": bad}))
+        assert asyncio.run(st.async_load()).tou_off_at is None
+    asyncio.run(st._store.async_save({"owned": False, "tou_off_at": at}))
+    assert asyncio.run(st.async_load()).tou_off_at is None       # bez własności nie ma naszego wyłączenia
+
+
+def test_record_with_the_marker_keeps_every_other_field():
+    # Wersja bez pola czyta rekord po nazwach pól i gubi nieznany klucz przy zapisie — reszta bez zmian.
+    st = ControlStore(object(), "e1")
+    s = ControlState(owned=True, consent=True, local_switch=True, tou_written={"tou_enabled": 0.0},
+                     tou_off_at="2026-09-23T04:00:30+00:00")
+    asyncio.run(st.async_save(s))
+    raw = dict(st._store._data)
+    raw.pop("tou_off_at")
+    asyncio.run(st._store.async_save(raw))
+    assert asyncio.run(st.async_load()) == replace(s, tou_off_at=None)

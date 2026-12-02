@@ -102,6 +102,16 @@ def _control(hass: HomeAssistant, rt: Any) -> dict | None:
     return _mask_value(raw, _serial_pattern(_serials(hass)), _known_mac_pattern(_macs(hass)))
 
 
+def _register_counts(budget: Any, keys: dict[str, int]) -> dict[str, int]:
+    """Ramki w oknie per rejestr: klucze jednego rejestru sumują się (ten sam podział co `WriteBudget`)."""
+    mapping = getattr(budget, "registers", None) or {}
+    out: dict[str, int] = {}
+    for key, n in keys.items():
+        reg = str(mapping.get(key, key))
+        out[reg] = out.get(reg, 0) + n
+    return out
+
+
 def _direct(rt: Any, conn: Any) -> dict:
     ex = rt.executor
     memory = getattr(ex, "_memory", None)
@@ -124,7 +134,8 @@ def _direct(rt: Any, conn: Any) -> dict:
         "static_conflicts": list(conn.static_conflicts),
         "probe": probe.to_dict() if probe is not None else None,
         "echo_only": sorted(conn.unreadable),
-        "nvm": {"keys": keys, "total": sum(keys.values()), "hit": bool(getattr(budget, "hit", False)),
+        "nvm": {"keys": keys, "total": sum(keys.values()), "registers": _register_counts(budget, keys),
+                "hit": bool(getattr(budget, "hit", False)),
                 "safety_offs": len(getattr(memory, "tou_safety_offs", ()) or ()),
                 "safety_off_capped": len(getattr(memory, "tou_safety_offs", ()) or ()) >= SAFETY_OFF_CAP,
                 "restore_ineffective": bool(getattr(memory, "budget_restore_ineffective", False))},

@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Schrijfbudget van Volcast voor de omvormer is op",
-      "description": "Volcast heeft de dagelijkse limiet voor wijzigingen van omvormerinstellingen bereikt, dus verdere wijzigingen wachten voorlopig. Als de omvormer in geforceerd laden of ontladen stond, zet Volcast hem terug in de normale modus in plaats van hem te laten doorlopen. Dit beschermt het geheugen van de omvormer; download de diagnose als het opnieuw gebeurt."
+      "description": "Volcast zit dicht bij of op de dagelijkse limiet voor wijzigingen van omvormerinstellingen (of het resterende budget dekt geen volledige herschrijving plus herstel), dus verdere wijzigingen wachten voorlopig. Als de omvormer in geforceerd laden of ontladen stond, zet Volcast hem terug in de normale modus in plaats van hem te laten doorlopen. Dit beschermt het geheugen van de omvormer; download de diagnose als het opnieuw gebeurt."
     },
     "tou_snapshot_lost": {
       "title": "Volcast heeft de opgeslagen kopie van het schema van je omvormer verloren",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "Het omvormerschema van Volcast heeft aandacht nodig",
       "description": "Volcast moest het tijdschema (time-of-use) van de omvormer vandaag om veiligheidsredenen vaak uitschakelen en heeft zijn dagelijkse limiet daarvoor bereikt. Het schema blijft zoals het nu is. Controleer de tijdsprogramma's van de omvormer en of een andere app ze wijzigt; download de diagnose als het opnieuw gebeurt."
+    },
+    "tou_control_stale": {
+      "title": "Omvormerschema van Volcast niet leesbaar",
+      "description": "Volcast kan de sensoren van de tijdvensterprogramma's van de omvormer al enige tijd niet lezen en kan het plan dus niet volgen. Controleer de Modbus-hub en de scaninterval van de sensoren zoals in de sjabloon beschreven en wacht op de volgende cyclus; deze melding verdwijnt zodra de programma's weer leesbaar zijn."
+    },
+    "tou_schedule_left_off": {
+      "title": "Omvormerschema van Volcast niet hersteld",
+      "description": "Het tijdvensterschema van de omvormer staat al meer dan 30 minuten uit na een beveiligingsuitschakeling, of de terugkeer naar uw eigen tijdvensterprogramma's is niet voltooid (bijvoorbeeld nadat de Volcast-besturing is uitgeschakeld). De omvormer werkt mogelijk in eigen verbruik of nog op de programma's van Volcast. Volcast probeert het elke cyclus opnieuw; deze melding verdwijnt zodra het schema weer aan staat of uw programma's zijn hersteld. Blijft ze staan, controleer dan de tijdvensterprogramma's van de omvormer en of een andere app ze wijzigt."
     },
     "control_record_dropped": {
       "title": "Volcast kon de omvormer niet terugzetten naar de vorige instellingen",

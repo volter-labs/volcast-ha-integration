@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Budget d'écriture de Volcast sur l'onduleur épuisé",
-      "description": "Volcast a atteint la limite quotidienne de modifications des réglages de l'onduleur, les modifications suivantes attendent donc pour le moment. Si l'onduleur était en charge ou décharge forcée, Volcast le remet en mode normal au lieu de le laisser tourner. Cela protège la mémoire de l'onduleur ; téléchargez le diagnostic si cela se reproduit."
+      "description": "Volcast est proche de la limite quotidienne de modifications des réglages de l'onduleur ou l'a atteinte (ou le budget restant ne couvre pas une réécriture complète plus la restauration), les modifications suivantes attendent donc pour le moment. Si l'onduleur était en charge ou décharge forcée, Volcast le remet en mode normal au lieu de le laisser tourner. Cela protège la mémoire de l'onduleur ; téléchargez le diagnostic si cela se reproduit."
     },
     "tou_snapshot_lost": {
       "title": "Volcast a perdu la copie enregistrée de la programmation de votre onduleur",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "La programmation de l'onduleur de Volcast demande votre attention",
       "description": "Volcast a dû désactiver de nombreuses fois aujourd'hui, par sécurité, la programmation horaire (time-of-use) de l'onduleur et a atteint sa limite quotidienne pour le faire. La programmation est laissée dans son état actuel. Vérifiez les programmes horaires de l'onduleur et si une autre application les modifie ; téléchargez le diagnostic si cela se reproduit."
+    },
+    "tou_control_stale": {
+      "title": "Programmation de l'onduleur Volcast illisible",
+      "description": "Volcast n'arrive plus à lire depuis un moment les capteurs des programmes horaires de l'onduleur et ne peut donc pas suivre le plan. Vérifiez le hub Modbus et les intervalles d'interrogation des capteurs selon le modèle, puis attendez le cycle suivant ; cet avis disparaît dès que les programmes sont de nouveau lisibles."
+    },
+    "tou_schedule_left_off": {
+      "title": "Programmation de l'onduleur Volcast non restaurée",
+      "description": "Depuis plus de 30 minutes, la programmation horaire de l'onduleur reste désactivée après une coupure de protection, ou le retour à vos propres programmes horaires n'est pas terminé (par exemple après la désactivation du pilotage Volcast). L'onduleur peut fonctionner en autoconsommation ou encore suivre les programmes de Volcast. Volcast réessaie à chaque cycle ; ce signalement disparaît dès que la programmation est réactivée ou que vos programmes sont restaurés. S'il persiste, vérifiez les programmes horaires de l'onduleur et si une autre application les modifie."
     },
     "control_record_dropped": {
       "title": "Volcast n'a pas pu remettre l'onduleur dans ses réglages précédents",

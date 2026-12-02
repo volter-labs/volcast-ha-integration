@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Wyczerpano limit zapisów Volcast do falownika",
-      "description": "Volcast osiągnął dzienny limit zmian ustawień falownika, więc dalsze zmiany na razie czekają. Jeśli falownik był w trybie wymuszonego ładowania lub rozładowania, Volcast przywraca jego normalny tryb zamiast zostawiać go włączonego. Chroni to pamięć falownika; pobierz diagnostykę, jeśli sytuacja się powtórzy."
+      "description": "Volcast jest blisko dziennego limitu zmian ustawień falownika lub go osiągnął (albo pozostały budżet nie wystarcza na pełne przepisanie z powrotem), więc dalsze zmiany na razie czekają. Jeśli falownik był w trybie wymuszonego ładowania lub rozładowania, Volcast przywraca jego normalny tryb zamiast zostawiać go włączonego. Chroni to pamięć falownika; pobierz diagnostykę, jeśli sytuacja się powtórzy."
     },
     "tou_snapshot_lost": {
       "title": "Volcast utracił zapisaną kopię harmonogramu falownika",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "Harmonogram falownika Volcast wymaga uwagi",
       "description": "Volcast musiał dziś wielokrotnie wyłączać harmonogram taryfowy falownika ze względów bezpieczeństwa i osiągnął dzienny limit takich wyłączeń. Harmonogram pozostaje w obecnym stanie. Sprawdź programy taryfowe falownika i to, czy inna aplikacja je zmienia; pobierz diagnostykę, jeśli sytuacja się powtórzy."
+    },
+    "tou_control_stale": {
+      "title": "Harmonogram falownika Volcast jest nieczytelny",
+      "description": "Volcast od pewnego czasu nie może odczytać czujników programów okien czasowych falownika, więc nie może realizować planu. Sprawdź hub Modbus i interwały odpytywania czujników zgodnie z szablonem, a potem poczekaj na kolejny cykl; to powiadomienie zniknie, gdy programy znów dadzą się odczytać."
+    },
+    "tou_schedule_left_off": {
+      "title": "Harmonogram falownika Volcast nie został przywrócony",
+      "description": "Od ponad 30 minut harmonogram okien czasowych falownika pozostaje wyłączony po ochronnym wyłączeniu albo powrót do Twoich programów okien czasowych się nie zakończył (na przykład po wyłączeniu sterowania Volcast). Falownik może pracować w trybie zużycia własnego albo nadal na programach Volcast. Volcast ponawia próbę w każdym cyklu; to zgłoszenie zniknie, gdy harmonogram znów będzie włączony albo Twoje programy zostaną przywrócone. Jeśli nie znika, sprawdź programy okien czasowych falownika i to, czy nie zmienia ich inna aplikacja."
     },
     "control_record_dropped": {
       "title": "Volcast nie mógł przywrócić poprzednich ustawień falownika",

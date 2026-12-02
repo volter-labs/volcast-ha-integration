@@ -1,15 +1,18 @@
 """Cykl okien czasowych (Deye) w trybie bezpośrednim."""
 import pytest
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 
-from custom_components.volcast.core.control.cycle import ControlMemory, Gates
-from custom_components.volcast.core.control.tou_cycle import commit_tou
-from custom_components.volcast.core.control.tou_writes import TouReport, run_tou_writes
+from custom_components.volcast.core.control.cycle import ControlMemory, Gates, Limits, Telemetry
+from custom_components.volcast.core.control.tou_cycle import commit_tou, decide_tou_cycle
+from custom_components.volcast.core.control.tou_writes import (ENABLE, TouReport, run_tou_writes, tou_restore_cost,
+                                                               tou_restore_writes, tou_snapshot)
 from custom_components.volcast.core.engines.time_window import compress, program_diff
+from custom_components.volcast.core.guard_state import WriteBudget
 from custom_components.volcast.core.write_sequence import OK, UNSUPPORTED
 from tests.sim.fixtures import deye_words
 
-from .tou_helpers import (DEYE, NOW, SELF, WAW, apply, daily_plan, decide, iso, reading)
+from .tou_helpers import (DEYE, GATES, NOW, SELF, WAW, apply, daily_plan, decide, iso, reading)
 from custom_components.volcast.core.slot import parse_schedule
 
 
@@ -225,3 +228,180 @@ def test_commit_counts_frames_only_with_now_wall():
 def test_decide_tou_cycle_fail_closed_on_exception():
     d, _ = decide(daily_plan(), reading(), rated=None)
     assert d.status == "error" and d.reason.startswith("exception:") and d.writes == []
+
+
+# ── rezerwa budżetu NVM: cała sekwencja + powrót, zanim harmonogram pójdzie OFF ──────────────────
+
+REG = DEYE.nvm_budget.registers
+PER_KEY = DEYE.nvm_budget.per_key
+OWNER = tou_snapshot(reading(), DEYE)                 # programy właściciela sprzed przejęcia
+RESERVE_KW = dict(soc_reserve=10.0, rated_power_w=10000.0)
+
+
+def _decide_snap(plan, rd, memory, snapshot=OWNER, now_mono=1000.0):
+    return decide_tou_cycle(profile=DEYE, schedule=plan, now_utc=NOW, now_mono=now_mono, tz=WAW,
+                            tele=Telemetry(soc=60.0, soc_age_s=5.0, battery_temp_c=None),
+                            limits=Limits(rated_power_w=10000.0), reading=rd, gates=GATES, memory=memory,
+                            owner_word=None if snapshot is None else snapshot["tou_word"], snapshot=snapshot)
+
+
+def _owner_soc_change():
+    """Programy zgodne z planem, właściciel zmienił SoC programu 1 (zmiana nie w stronę bezpieczną):
+    sekwencja = OFF + tou.1.soc + ON."""
+    plan = daily_plan()
+    words = _settled_words(plan)
+    words[166] = 55
+    return plan, words
+
+
+def _memory_with(key, frames):
+    memory = ControlMemory.for_profile(DEYE)
+    for _ in range(frames):
+        memory.budget.note(key, NOW.timestamp() - 60)
+    return memory
+
+
+def _per_register(memory):
+    out = Counter()
+    for key, n in memory.budget.counts(NOW.timestamp()).items():
+        out[REG.get(key, key)] += n
+    return out
+
+
+# 146: sekwencja OFF + ON (2) + powrót OFF + słowo właściciela (2) = 4 → dokładnie przy 44 ramkach
+_EXACT_146 = PER_KEY - 4
+
+
+@pytest.mark.parametrize("snapshot", [OWNER, None], ids=["snapshot", "no_snapshot"])
+def test_reserve_one_short_holds_the_whole_rewrite(snapshot):
+    plan, words = _owner_soc_change()
+    memory = _memory_with(ENABLE, _EXACT_146 + 1)
+    d = _decide_snap(plan, reading(words), memory, snapshot)
+    assert (d.status, d.reason, d.writes) == ("idle", "held", [])
+    assert {"nvm_budget", "nvm_budget_reserve"} <= set(d.notes)
+    assert ENABLE in d.pre_held and memory.budget.hit is True
+    assert reading(words).tou_enabled                  # harmonogram zostaje ON ze starym programem
+
+
+def test_reserve_exact_runs_the_sequence_and_a_restore_within_per_key():
+    plan, words = _owner_soc_change()
+    memory = _memory_with(ENABLE, _EXACT_146)
+    d = _decide_snap(plan, reading(words), memory)
+    assert d.status == "write" and [w.key for w in d.writes] == [ENABLE, "tou.1.soc", ENABLE]
+    assert "nvm_budget_reserve" not in d.notes and memory.budget.hit is False
+    for w in d.writes:
+        memory.budget.note(w.key, NOW.timestamp())
+    restore = tou_restore_writes(DEYE, OWNER, reading(apply(words, d.writes)), **RESERVE_KW)
+    assert restore[0].key == ENABLE and restore[-1].key == "tou_word"
+    for w in restore:
+        memory.budget.note(w.key, NOW.timestamp())
+    per = _per_register(memory)
+    assert per[146] == PER_KEY                           # pełna sekwencja + powrót: dokładnie limit
+    assert max(per.values()) <= PER_KEY and sum(per.values()) <= DEYE.nvm_budget.total
+
+
+def test_reserve_plus_one_runs_the_sequence():
+    plan, words = _owner_soc_change()
+    memory = _memory_with(ENABLE, _EXACT_146 - 1)
+    d = _decide_snap(plan, reading(words), memory)
+    assert d.status == "write" and memory.budget.hit is False
+
+
+def test_reserve_counts_restore_word_entries_on_the_same_register():
+    # wpisy `tou_word` (powrót surowego słowa) to ten sam rejestr 146
+    plan, words = _owner_soc_change()
+    memory = _memory_with("tou_word", _EXACT_146 + 1)
+    d = _decide_snap(plan, reading(words), memory)
+    assert d.writes == [] and "nvm_budget_reserve" in d.notes
+
+
+def test_unchanged_programs_need_no_budget():
+    plan = daily_plan()
+    memory = _memory_with(ENABLE, PER_KEY)
+    d = _decide_snap(plan, reading(_settled_words(plan)), memory)
+    assert (d.status, d.reason) == ("idle", "nothing_to_write") and memory.budget.hit is False
+
+
+def test_enable_only_needs_one_frame_without_restore_reserve():
+    # Harmonogram wyłączony z zewnątrz, programy zgodne: samo ON (1 ramka 146). Rezerwa powrotu go nie
+    # blokuje — wstrzymanie zostawiłoby harmonogram OFF, a plan niewykonany.
+    plan = daily_plan()
+    words = _settled_words(plan)
+    words[146] = 0xFE
+    d = _decide_snap(plan, reading(words), _memory_with(ENABLE, PER_KEY - 1))
+    assert d.status == "write" and [w.key for w in d.writes] == [ENABLE] and "nvm_budget" not in d.notes
+    d = _decide_snap(plan, reading(words), _memory_with(ENABLE, PER_KEY))
+    assert (d.status, d.writes) == ("idle", []) and "nvm_budget" in d.notes
+    assert "nvm_budget_reserve" not in d.notes
+
+
+def test_safety_change_without_reserve_switches_schedule_off_outside_budget():
+    # Odczyt: harmonogram ładuje z sieci tam, gdzie plan nie ładuje (zmiana w stronę bezpieczną). Bez miejsca
+    # na całą sekwencję z rezerwą — wyłączenie bezpieczeństwa (jedna ramka OFF, poza budżetem), jak dotąd.
+    memory = _memory_with(ENABLE, _EXACT_146 + 2)
+    d = _decide_snap(daily_plan(), reading(), memory, snapshot=None)
+    assert d.status == "write" and [w.key for w in d.writes] == [ENABLE] and not d.writes[0].value & 1
+    assert "tou_safety_off" in d.notes and "nvm_budget" in d.notes
+
+
+def test_restore_cost_matches_the_restore_writes():
+    plan, words = _owner_soc_change()
+    d = _decide_snap(plan, reading(words), ControlMemory.for_profile(DEYE))
+    after = reading(apply(words, d.writes))
+    want = Counter(w.key for w in tou_restore_writes(DEYE, OWNER, after, **RESERVE_KW))
+    got = tou_restore_cost(DEYE, OWNER, after.programs, after.image.words(146, 1)[0], after.image)
+    assert got == want and got[ENABLE] == 1 and got["tou_word"] == 1
+
+
+def test_restore_cost_without_snapshot_is_an_upper_bound():
+    plan, words = _owner_soc_change()
+    d = _decide_snap(plan, reading(words), ControlMemory.for_profile(DEYE))
+    after = reading(apply(words, d.writes))
+    bound = tou_restore_cost(DEYE, None, after.programs, after.image.words(146, 1)[0], after.image)
+    for snap in (OWNER, None):
+        real = Counter(w.key for w in tou_restore_writes(DEYE, snap, after, **RESERVE_KW))
+        assert all(bound[k] >= n for k, n in real.items())
+    assert bound[ENABLE] == 1 and bound["tou_word"] == 1
+    assert bound["tou.1.grid_charge"] == bound["tou.1.sell"] == 1     # oba bity słowa flag 172
+
+
+def test_restore_cost_nothing_to_restore():
+    rd = reading()
+    assert tou_restore_cost(DEYE, OWNER, rd.programs, rd.image.words(146, 1)[0], rd.image) == Counter()
+
+
+def test_fits_counts_bits_of_one_flags_register_together():
+    budget = WriteBudget.for_profile(DEYE)
+    for _ in range(PER_KEY - 2):
+        budget.note("tou.1.sell", NOW.timestamp())
+    need = {"tou.1.grid_charge": 1, "tou.1.sell": 1}
+    assert budget.fits(need, NOW.timestamp()) == set() and budget.hit is False
+    budget.note("tou.1.grid_charge", NOW.timestamp())
+    assert budget.fits(need, NOW.timestamp()) == {"tou.1.grid_charge", "tou.1.sell"} and budget.hit is True
+
+
+def test_fits_respects_total_and_accepts_register_addresses():
+    budget = WriteBudget(per_key=5, total=6, registers={"a": 1, "b": 1, "c": 2})
+    for k in ("a", "c", "c"):
+        budget.note(k, 0.0)
+    assert budget.fits({1: 3}, 0.0) == set()               # rejestr 1: 1 + 3 ≤ 5, razem 6 ≤ 6
+    assert budget.fits({"b": 4}, 0.0) == {"b"}             # rejestr 1: 1 + 4 ≤ 5, ale razem 7 > 6
+    assert budget.fits({"b": 0, "c": 1}, 0.0) == set()     # zero ramek niczego nie blokuje
+    with pytest.raises(ValueError):
+        budget.fits({"a": -1}, 0.0)
+
+
+def test_reserve_on_flags_register_counts_sequence_and_restore():
+    # Właściciel zdjął ładowanie z sieci w programie 2 (słowo flag 173; nie w stronę bezpieczną): sekwencja
+    # pisze bit ładowania (1 ramka 173), powrót do migawki pisze go z powrotem (1 ramka 173). Wpisy innego
+    # bitu tego samego słowa (`tou.2.sell`) liczą się do tego samego rejestru.
+    plan = daily_plan()
+    words = _settled_words(plan)
+    words[173] = 0
+    snap = {**OWNER, "programs": [list(p) for p in OWNER["programs"]]}
+    snap["programs"][1][3] = 0
+    ok = _decide_snap(plan, reading(words), _memory_with("tou.2.sell", PER_KEY - 2), snap)
+    assert ok.status == "write" and "tou.2.grid_charge" in [w.key for w in ok.writes]
+    held = _decide_snap(plan, reading(words), _memory_with("tou.2.sell", PER_KEY - 1), snap)
+    assert held.writes == [] and {"nvm_budget", "nvm_budget_reserve"} <= set(held.notes)
+    assert "tou.2.grid_charge" in held.pre_held
