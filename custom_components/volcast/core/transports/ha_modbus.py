@@ -47,9 +47,11 @@ czytamy od razu, bez względu na wiek — chyba że wołający zażąda świeże
 gdy czujnik ma długi `scan_interval`) zwraca słowa wyłącznie wtedy, gdy KAŻDY czujnik zakresu ma stan
 stemplowany po `teraz_utc − max_age_s` (próg liczony przy wywołaniu) i — dla rejestru z zapisem w toku —
 po zapisie. Starszy czujnik dostaje jedno `update_entity`; brak świeżego stanu do terminu `timeout_s` (od
-wywołania) → `RequestTimeout`. Wymaganie i termin żyją tylko w tym wywołaniu: równoległy odczyt (odpytanie
-cyklu) ani przekroczenie czasu nie zmieniają stanu współdzielonego, więc nie mogą przepuścić starego słowa
-do świeżego odczytu ani zatrzymać zwykłego odczytu na cudzym terminie.
+wywołania) → `RequestTimeout`. Czujnik jeszcze nieżywy (stan odtworzony po restarcie HA albo przeładowaniu
+`modbus`, patrz `_live`) też dostaje prośbę i czeka na stan zapisany po bazie; nadal nieżywy w terminie →
+`RegisterNotLive` (bez licznika przekroczeń czasu łącza). Wymaganie i termin żyją tylko w tym wywołaniu:
+równoległy odczyt (odpytanie cyklu) ani przekroczenie czasu nie zmieniają stanu współdzielonego, więc nie mogą
+przepuścić starego słowa do świeżego odczytu ani zatrzymać zwykłego odczytu na cudzym terminie.
 
 WARUNEK mapy: wyłącznie czujniki bazowe platformy `modbus` (`sensor.*`), jeden na rejestr, które same
 czytają swój rejestr przez hub. Czujniki `slave_count`/`virtual_count` (`SlaveSensor`, encja koordynatora)
@@ -63,7 +65,7 @@ Sprawdzenie — `sensor_check(entity_id) -> przyczyna | None` wstrzyknięte prze
 `SlaveSensor`); bez importu HA. Kontrakt pilnuje `tests_ha/test_ha_modbus_transport_real_ha.py`.
 
 Podpięcie pod połączenie trybu bezpośredniego (ten sam `kind == "direct"`, inny transport):
-* tożsamość — rejestry identyfikacji (Deye: 0, 3–7, 20–21) czytane zwykłym `read`, gdy są w mapie;
+* tożsamość — rejestry identyfikacji (Deye: 0, 3–7, 20–21) czytane `read_fresh` (klient rejestrów), gdy są w mapie;
 * wiek obrazu — `image_at_mono(adresy)` / `last_read_at_mono`: NAJSTARSZY stempel czujników na zegarze
   monotonicznym transportu (`clock`, ten sam co wykonawcy), nie chwila startu odpytywania;
 * drugi sterownik — `conflict` (obce wywołanie `modbus.write_register`/`write_coil` na naszym hubie
@@ -540,9 +542,12 @@ class HaModbusTransport:
         refresh_asked = False
         self._observe_all()
         while True:
-            words, written = self._image(addrs)
+            # czujnik nieżywy (stan odtworzony po restarcie HA / przeładowaniu `modbus`) też dostaje prośbę
+            # o odczyt — dopiero stan zapisany po bazie (`_live`) i po progu wieku jest słowem z magistrali
+            words, written, cold = self._scan(addrs)
             # bez `await` między obrazem a sprawdzeniem stempli — słowa i stemple z tej samej chwili
-            stale = sorted({*written, *(a for a in addrs if not _fresh(self._state(self._registers[a]), required))})
+            stale = sorted({*written, *cold,
+                            *(a for a in addrs if not _fresh(self._state(self._registers[a]), required))})
             if not stale:
                 self.stats.last_ok_mono = self._clock()
                 self.last_read_at_mono = self.image_at_mono(addrs)
@@ -550,6 +555,8 @@ class HaModbusTransport:
                 return words
             now = self._clock()
             if now >= deadline:
+                if cold:
+                    raise RegisterNotLive(cold)        # czujnik bez odczytu magistrali od startu — nie łącze
                 self.stats.timeouts += 1
                 self.stats.consecutive_timeouts += 1
                 raise RequestTimeout("register sensors not refreshed in time")
@@ -568,7 +575,15 @@ class HaModbusTransport:
         return addrs
 
     def _image(self, addrs: range) -> tuple[list[int], list[int]]:
-        """(słowa, adresy jeszcze nieświeże po zapisie); brak/niepoprawna wartość — wyjątek."""
+        """(słowa, adresy jeszcze nieświeże po zapisie); brak/niepoprawna wartość albo rejestr nieżywy — wyjątek."""
+        words, stale, cold = self._scan(addrs)
+        if cold:
+            raise RegisterNotLive(cold)
+        return words, stale
+
+    def _scan(self, addrs: range) -> tuple[list[int], list[int], list[int]]:
+        """(słowa, adresy nieświeże po zapisie, adresy nieżywe — `_live`); brak/niepoprawna wartość — wyjątek.
+        Przy adresach nieżywych słowa są niepełne — wołający nie zwraca ich wtedy nigdy."""
         words: list[int] = []
         missing: list[int] = []
         bad: list[int] = []
@@ -605,9 +620,7 @@ class HaModbusTransport:
             raise MissingRegister(missing)
         if bad:
             raise RegisterValueError(bad)
-        if cold:
-            raise RegisterNotLive(cold)
-        return words, stale
+        return words, stale, cold
 
     def _observe_all(self) -> None:
         """Baza „żywości” dla WSZYSTKICH czujników mapy przy każdym odczycie (nie tylko czytanego bloku): odczyt,

@@ -13,7 +13,8 @@ from custom_components.volcast.core.transports.base import LinkDown, RegisterTra
 from custom_components.volcast.core.transports.ha_modbus import (
     BACKGROUND_TASK_NAME, CHECK_FAILED, HA_MODBUS_KIND, NOT_LOADED, NOT_MODBUS_PLATFORM, NOT_REGISTERED,
     NOT_SENSOR_DOMAIN, REGISTRY_UNAVAILABLE, SLAVE_SENSOR, HaModbusConfig, HaModbusTransport, MissingRegister,
-    RegisterValueError, UnsupportedSensor, WriteUnconfirmed, bus_sensor_problem, validate_ha_modbus_config)
+    RegisterNotLive, RegisterValueError, UnsupportedSensor, WriteUnconfirmed, bus_sensor_problem,
+    validate_ha_modbus_config)
 from custom_components.volcast.core.transports.modbus_frames import FC_WRITE_MULTIPLE, FC_WRITE_SINGLE
 
 from .helpers import FakeClock
@@ -623,6 +624,46 @@ async def test_read_fresh_on_a_closed_transport_is_link_down(inv, clock):
     await t.close()
     with pytest.raises(LinkDown):
         await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+
+
+def _cold(inv: Inverter, clock: FakeClock) -> HaModbusTransport:
+    """Transport tuż po starcie HA: stany czujników to dopiero baza (odtworzenie), bez `poll_all`."""
+    cfg = HaModbusConfig(hub=HUB, device_address=UNIT, registers=inv.entities)
+    return HaModbusTransport(inv.hass, cfg, clock=clock, sleep=clock.sleep, utcnow=inv.utcnow)
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_cold_sensor_requests_a_refresh_and_reads_the_live_word(inv, clock):
+    t = _cold(inv, clock)                           # stan odtworzony ze ŚWIEŻYM stemplem (mieści się w max_age)
+    inv.bank[146] = 0xAB                            # falownik zmieniony podczas restartu HA
+    with pytest.raises(RegisterNotLive):
+        await t.read(146, 1)                        # zwykły odczyt dalej czeka na odpytanie
+    assert _updates(inv) == []
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]
+    assert _updates(inv) == [{"entity_id": [inv.entities[146]]}]
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_cold_sensor_without_a_refresh_never_returns_the_restored_word(inv, clock):
+    t = _cold(inv, clock)
+    inv.refresh_on_request = False
+    start = clock.now
+    with pytest.raises(RegisterNotLive):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    assert len(_updates(inv)) == 1 and clock.now - start <= 5.0 + 0.5
+    assert t.stats.timeouts == 0                    # czujnik nieżywy — nie przekroczenie czasu łącza
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_replaced_entity_needs_a_state_after_the_restore(inv, clock):
+    t = _transport(inv, clock)
+    eid = inv.entities[146]
+    inv.hass.data["sensor"].entities[eid] = ModbusRegisterSensor()      # `modbus.reload`: nowy obiekt encji
+    clock.advance(0.01)
+    inv.hass.states.set(eid, str(0xFE), inv.utcnow())                   # odtworzony stan z nowym stemplem
+    inv.bank[146] = 0x11
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0x11]
+    assert _updates(inv) == [{"entity_id": [eid]}]
 
 
 def test_ha_modbus_reads_without_gap_merging():
