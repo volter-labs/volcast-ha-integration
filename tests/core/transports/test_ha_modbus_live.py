@@ -31,6 +31,7 @@ def inv(clock):
 @pytest.mark.asyncio
 async def test_state_written_before_the_transport_started_is_not_live(inv, clock):
     t = _transport(inv, clock)                       # stany z dodania encji (odtworzone) — sprzed startu
+    inv.refresh_on_request = False                   # hub jeszcze niepołączony: prośba o odpytanie nic nie czyta
     with pytest.raises(RegisterNotLive) as err:
         await t.read(146, 3)
     assert isinstance(err.value, MissingRegister) and err.value.addrs == (146, 147, 148)

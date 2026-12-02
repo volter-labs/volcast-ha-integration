@@ -818,6 +818,11 @@ async def test_restored_states_after_an_ha_restart_give_no_takeover_until_a_real
     for eid in list(h.hass.data["sensor"].by_id):    # start HA: encje z rejestru jako `unavailable` (zaślepka)
         h.hass.data["sensor"].by_id[eid] = HubSensor(int(eid.rsplit("_", 1)[1]))
         h.hass.states.set(eid, "unavailable", h.hub.utcnow())
+    update = h.hass.services.handlers[("homeassistant", "update_entity")]
+
+    async def not_connected(_data):                  # hub niepołączony: prośba o odpytanie nic nie czyta
+        return None
+    h.hass.services.handlers[("homeassistant", "update_entity")] = not_connected
     await h.start(raw=TOU_RAW)
     try:
         h.clock.advance(1.0)                         # dodanie encji: odtworzone słowa, świeży stempel
@@ -827,6 +832,7 @@ async def test_restored_states_after_an_ha_restart_give_no_takeover_until_a_real
         await h.ex.async_tick()
         assert h.conn.identity != "confirmed" and h.conn.reading is None
         assert not h.ex.owned and h.ex._state.tou_snapshot is None and h.service_writes() == []
+        h.hass.services.handlers[("homeassistant", "update_entity")] = update     # hub połączony
         await h.cycle()                              # pierwsze prawdziwe odpytanie huba
         await h.ex.async_tick()
         assert h.conn.identity == "confirmed" and h.ex.owned

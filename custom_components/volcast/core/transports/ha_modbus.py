@@ -41,7 +41,10 @@ wywołania pod jednym zamkiem, a czujnik zapisuje stan zaraz po swoim odczycie, 
 zapisu nie dostanie stempla późniejszego niż T. Odczyt nieświeżego rejestru prosi raz o odświeżenie
 (`homeassistant.update_entity`, bez czekania) i czeka do terminu `readback_timeout_s` liczonego od
 zapisu; po terminie `RequestTimeout` (odczyt zwrotny nieznany, nie sukces). Rejestry niezapisane
-czytamy od razu, bez względu na wiek — chyba że wołający zażąda świeżego słowa (`read_fresh`).
+czytamy od razu, bez względu na wiek — chyba że wołający zażąda świeżego słowa (`read_fresh`). Rejestr nieżywy
+albo bez wartości to dalej błąd zwykłego odczytu, ale odczyt prosi wtedy (bez czekania, najwyżej raz na
+`FRESH_NO_VALUE_REFRESH_S` na czujnik, wspólnie ze świeżym odczytem) o odpytanie DOKŁADNIE tych czujników —
+następny cykl czyta słowo z magistrali, nie czeka na `scan_interval`.
 
 Świeży odczyt: `read_fresh(adres, liczba, max_age_s=…, timeout_s=…)` (np. przed odczytem-modyfikacją-zapisem,
 gdy czujnik ma długi `scan_interval`) zwraca słowa wyłącznie wtedy, gdy KAŻDY czujnik zakresu ma stan
@@ -488,8 +491,9 @@ class HaModbusTransport:
             else (lambda eid: bus_sensor_problem(hass, eid))
         # zapisy w toku: adres → (czas zapisu UTC, termin odczytu zwrotnego na zegarze monotonicznym)
         self._pending: dict[int, tuple[datetime, float]] = {}
-        # świeży odczyt: encja → chwila ostatniej prośby o odczyt (zegar monotoniczny; próg czujników bez wartości)
-        self._asked: dict[str, float] = {}
+        # encja → chwila ostatniej prośby o odpytanie (zegar monotoniczny, UTC) — próg `FRESH_NO_VALUE_REFRESH_S`
+        # wspólny dla zwykłego i świeżego odczytu
+        self._asked: dict[str, tuple[float, datetime]] = {}
         # „żywość” po starcie: encja → (obiekt encji, stempel PIERWSZEGO stanu z wartością, jaki widzieliśmy);
         # rejestr czytelny dopiero przy stemplu późniejszym (patrz `_live`). `live_only=False` — tylko podgląd
         # kreatora (bez zapisu i migawki).
@@ -522,7 +526,13 @@ class HaModbusTransport:
         refresh_asked = False
         self._observe_all()
         while True:
-            words, stale = self._image(addrs)
+            try:
+                words, stale = self._image(addrs)
+            except MissingRegister:
+                # czujnik nieżywy albo bez wartości: jedna prośba o odpytanie (bez czekania, z progiem na czujnik)
+                # — następny cykl czyta słowo z magistrali zamiast czekać na `scan_interval`; błąd bez zmian
+                await self._nudge(addrs)
+                raise
             if not stale:
                 self.stats.last_ok_mono = self._clock()
                 self.last_read_at_mono = self.image_at_mono(addrs)
@@ -583,13 +593,14 @@ class HaModbusTransport:
                 raise RequestTimeout("register sensors not refreshed in time")
             if not refresh_asked:
                 refresh_asked = True
-                held = [a for a in valueless if 0.0 <= now - self._asked.get(self._registers[a], -math.inf)
-                        < FRESH_NO_VALUE_REFRESH_S]
-                if held:
-                    raise MissingRegister(held)        # prośba była niedawno — bez kolejnej i bez czekania
-                for a in stale:
-                    self._asked[self._registers[a]] = now
-                await self._request_refresh(stale)
+                held = {*(a for a in valueless if self._held(a, now)),
+                        *(a for a in cold if self._held(a, now, cold=True))}
+                if held & set(valueless):
+                    # prośba była niedawno (także ze zwykłego odczytu) — bez kolejnej i bez czekania
+                    raise MissingRegister(sorted(held & set(valueless)))
+                # czujnik nieżywy z niedawną prośbą: bez drugiej — czekamy na jej skutek do terminu
+                ask = [a for a in stale if a not in held]
+                await self._ask(ask, now)
                 continue                       # odświeżenie mogło już dojść — sprawdź przed czekaniem
             await self._sleep(min(self.cfg.readback_poll_s, deadline - now))
 
@@ -711,6 +722,44 @@ class HaModbusTransport:
         if eid is None or self._problem(eid) is not None:
             return None
         return self.hass.states.get(eid)
+
+    def _held(self, addr: int, now: float, *, cold: bool = False) -> bool:
+        """Czy o odpytanie czujnika adresu proszono krócej niż `FRESH_NO_VALUE_REFRESH_S` temu. Czujnik nieżywy
+        (`cold`) — tylko dopóki prośba nie dała nowego stanu: pierwsza wartość po `unknown` jest dopiero bazą
+        (`_live`) i potrzebuje kolejnego odpytania. Czujnik bez wartości — zawsze (martwy falownik: każde
+        odpytanie kończy się nowym stanem `unavailable`)."""
+        eid = self._registers[addr]
+        asked = self._asked.get(eid)
+        if asked is None or not 0.0 <= now - asked[0] < FRESH_NO_VALUE_REFRESH_S:
+            return False
+        return not cold or not _fresh(self._state(eid), asked[1])
+
+    async def _ask(self, addrs: list[int], now: float) -> None:
+        """Prośba o odpytanie z zapisem chwili (próg) — jedna dla podanych adresów."""
+        if not addrs:
+            return
+        at = (now, self._utcnow())
+        for a in addrs:
+            self._asked[self._registers[a]] = at
+        await self._request_refresh(addrs)
+
+    async def _nudge(self, addrs: range) -> None:
+        """Zwykły odczyt bez słowa: prośba o odpytanie DOKŁADNIE czujników nieżywych albo bez wartości (obecnych,
+        spełniających warunek mapy), z progiem `FRESH_NO_VALUE_REFRESH_S` wspólnym ze świeżym odczytem."""
+        now = self._clock()
+        ask: list[int] = []
+        for a in addrs:
+            eid = self._registers.get(a)
+            if eid is None or self._problem(eid) is not None:
+                continue
+            state = self._state(eid)
+            w = _word(state)
+            if w is None and _no_value(state) and not self._held(a, now):
+                ask.append(a)
+            elif isinstance(w, int) and self.live_only and not self._live(eid, state) \
+                    and not self._held(a, now, cold=True):
+                ask.append(a)
+        await self._ask(ask, now)
 
     async def _request_refresh(self, addrs: list[int]) -> None:
         """Jedna prośba o odpytanie czujników (bez czekania); porażka = czekamy na zwykłe odpytanie."""
