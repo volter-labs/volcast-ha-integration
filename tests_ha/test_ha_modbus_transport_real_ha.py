@@ -223,51 +223,71 @@ async def test_private_modbus_entity_attributes_on_real_classes(hass: HomeAssist
 
 class _Bus:
     """Symulator magistrali podstawiony pod hub: `async_pb_call` czyta bank rejestrów (prawdziwy hub
-    `modbus` wymaga pymodbus i gniazda — klasy encji HA są prawdziwe)."""
+    `modbus` wymaga pymodbus i gniazda — klasy encji HA są prawdziwe). `fail` = błąd magistrali (wynik None,
+    jak w prawdziwym hubie), czujnik staje się `unavailable`."""
 
     def __init__(self, bank: dict[int, int]) -> None:
         import asyncio
         self.name, self.config_delay, self.bank, self.reads, self.entities = "deye_hub", 0, bank, [], []
         self.event_connected = asyncio.Event()
+        self.fail = False
 
     async def async_pb_call(self, unit, address, count, input_type):
         self.reads.append(address)
+        if self.fail:
+            return None
         return SimpleNamespace(registers=[self.bank[address + i] for i in range(count)])
 
 
-async def _real_sensors(hass: HomeAssistant, m, bus: _Bus, addrs, scan_interval: int = 300):
-    """Prawdziwe `ModbusRegisterSensor` w prawdziwej platformie `modbus` (rejestr encji, `hass.data['sensor']`)
-    i prawdziwa usługa `homeassistant.update_entity`; zwraca mapę adres → entity_id."""
+@pytest.fixture
+async def real_sensors(hass: HomeAssistant, modbus_classes):
+    """Fabryka: prawdziwe `ModbusRegisterSensor` w prawdziwej platformie `modbus` (rejestr encji,
+    `hass.data['sensor']`, semafor `parallel_updates` = 1 jak `PARALLEL_UPDATES` integracji) i prawdziwa usługa
+    `homeassistant.update_entity`; zwraca mapę adres → entity_id. Encje i transporty sprząta po teście."""
+    import asyncio
     import logging
     from datetime import timedelta
 
-    from homeassistant.core import callback
     from homeassistant.helpers.entity_platform import EntityPlatform
     from homeassistant.setup import async_setup_component
 
-    assert await async_setup_component(hass, "homeassistant", {})
-    log = logging.getLogger(__name__)
-    hass.data["sensor"] = EntityComponent(log, "sensor", hass)
-    ents = []
-    for i, a in enumerate(addrs):
-        conf = {"name": f"volcast reg {a}", "address": a, "unique_id": f"volcast_reg_{a}", "data_type": "uint16",
-                "slave": 1, "scan_interval": scan_interval}
-        ents.append(m.ModbusRegisterSensor(hass, bus, m.struct_validator(m.SENSOR_SCHEMA(conf)), 0))
-    plat = EntityPlatform(hass=hass, logger=log, domain="sensor", platform_name="modbus", platform=None,
-                          scan_interval=timedelta(seconds=30), entity_namespace=None)
-    await plat.async_add_entities(ents)
-    bus.entities = ents                                                      # sprzątanie: `async_disable` zdejmuje zegar
-    reg = er.async_get(hass)
-    return {a: reg.async_get_entity_id("sensor", "modbus", f"volcast_reg_{a}") for a in addrs}
+    made: list[tuple[_Bus, list]] = []
+    transports: list[HaModbusTransport] = []
 
+    async def make(bus: _Bus, addrs, scan_interval: int = 300):
+        assert await async_setup_component(hass, "homeassistant", {})
+        log = logging.getLogger(__name__)
+        hass.data["sensor"] = EntityComponent(log, "sensor", hass)
+        ents = []
+        for a in addrs:
+            conf = {"name": f"volcast reg {a}", "address": a, "unique_id": f"volcast_reg_{a}",
+                    "data_type": "uint16", "slave": 1, "scan_interval": scan_interval}
+            ents.append(modbus_classes.ModbusRegisterSensor(
+                hass, bus, modbus_classes.struct_validator(modbus_classes.SENSOR_SCHEMA(conf)), 0))
+        plat = EntityPlatform(hass=hass, logger=log, domain="sensor", platform_name="modbus", platform=None,
+                              scan_interval=timedelta(seconds=30), entity_namespace=None)
+        plat.parallel_updates = asyncio.Semaphore(1)                         # PARALLEL_UPDATES = 1
+        made.append((bus, ents))
+        await plat.async_add_entities(ents)
+        reg = er.async_get(hass)
+        ids = {a: reg.async_get_entity_id("sensor", "modbus", f"volcast_reg_{a}") for a in addrs}
+        t = HaModbusTransport(hass, HaModbusConfig(hub="deye_hub", device_address=1, registers=ids))
+        transports.append(t)
+        return ids, t
 
-async def _stop(bus: _Bus) -> None:
-    for e in bus.entities:
-        await e.async_remove()                                               # zdejmuje zegary encji
+    try:
+        yield make
+    finally:
+        for t in transports:
+            await t.close()
+        for _bus, ents in made:
+            for e in ents:
+                await e.async_remove()                                       # zdejmuje zegary encji
 
 
 async def _poll_once(hass: HomeAssistant, bus: _Bus):
-    """Pierwsze odpytanie po połączeniu huba (jak `async_await_connection`), potem krótka przerwa na zegar."""
+    """Pierwsze odpytanie po połączeniu huba (jak `async_await_connection`, zegar `config_delay + 0.1` s —
+    prawdziwy zegar pętli, `freezer` go nie ruszy)."""
     import asyncio
     bus.event_connected.set()
     for _ in range(50):
@@ -278,65 +298,76 @@ async def _poll_once(hass: HomeAssistant, bus: _Bus):
     await hass.async_block_till_done()
 
 
-async def test_read_fresh_refreshes_a_real_slow_modbus_sensor(hass: HomeAssistant, modbus_classes):
+async def _age(seconds: float) -> None:
+    """Krótka rzeczywista przerwa: stemple stanów HA pochodzą z `dt_util.utcnow()`, a `freezer` (freezegun)
+    zawiesza pętlę zdarzeń (jej `time.monotonic` też staje) — dlatego próg wieku skracamy, a nie przesuwamy zegar."""
+    import asyncio
+    await asyncio.sleep(seconds)
+
+
+async def test_read_fresh_refreshes_a_real_slow_modbus_sensor(hass: HomeAssistant, real_sensors):
     """`scan_interval: 300`: zmiana w symulatorze po ostatnim odpytaniu — `read_fresh` oddaje NOWE słowo
     bez czekania na odpytanie (prawdziwe `homeassistant.update_entity` na `ModbusRegisterSensor`)."""
     bus = _Bus({172: 0, 173: 0})
-    ids = await _real_sensors(hass, modbus_classes, bus, [172, 173])
-    t = HaModbusTransport(hass, HaModbusConfig(hub="deye_hub", device_address=1, registers=ids))
+    _ids, t = await real_sensors(bus, [172, 173])
     await _poll_once(hass, bus)
-    first = await t.read_fresh(172, 2, max_age_s=10, timeout_s=5)         # pierwsze odpytanie po starcie
-    assert first == [0, 0]
+    assert await t.read_fresh(172, 2, max_age_s=10, timeout_s=5) == [0, 0]
     bus.bank[172] = 0b10                                                     # zmiana właściciela po odpytaniu
     n = len(bus.reads)
-    import asyncio
-    await asyncio.sleep(1.1)                                                 # stempel starszy niż max_age_s
-    got = await t.read_fresh(172, 2, max_age_s=1, timeout_s=5)
+    await _age(0.15)                                                         # stempel starszy niż max_age_s
+    got = await t.read_fresh(172, 2, max_age_s=0.1, timeout_s=5)
     assert got == [0b10, 0] and len(bus.reads) > n
-    await t.close()
-    await _stop(bus)
 
 
-async def test_read_fresh_on_a_real_sensor_not_yet_polled_since_setup(hass: HomeAssistant, modbus_classes):
-    """Czujnik dodany, hub jeszcze nie odpytał magistrali. Prawdziwy HA: bez stanu odtworzonego czujnik ma
-    stan `unknown` (brak wartości → `MissingRegister`, bez żądania odczytu); ze stanem odtworzonym po restarcie
-    (świeży stempel, wartość sprzed restartu) jest nieżywy — `read_fresh` prosi o odczyt i zwraca słowo z magistrali."""
-    from pytest_homeassistant_custom_component.common import mock_restore_cache_with_extra_data
-    from homeassistant.core import State
-
-    from custom_components.volcast.core.transports.ha_modbus import MissingRegister
+async def test_read_fresh_on_a_never_polled_real_sensor(hass: HomeAssistant, real_sensors):
+    """Czujnik dodany, hub jeszcze nie odpytał magistrali, brak stanu odtworzonego: stan `unknown`.
+    Pierwsze `read_fresh` prosi o odczyt (`update_entity`), ale pierwsza wartość czujnika jest tylko bazą
+    (mogłaby być odtworzona) — `RegisterNotLive`; dopiero następne odczytanie daje słowo z magistrali."""
+    from custom_components.volcast.core.transports.ha_modbus import RegisterNotLive
 
     bus = _Bus({172: 0b101})
-    ids = await _real_sensors(hass, modbus_classes, bus, [172])
-    t = HaModbusTransport(hass, HaModbusConfig(hub="deye_hub", device_address=1, registers=ids))
-    assert bus.reads == []
-    with pytest.raises(MissingRegister):                                     # nigdy nieodczytany, bez odtworzenia
-        await t.read_fresh(172, 1, max_age_s=10, timeout_s=0.2)
-    await t.close()
-    await _stop(bus)
+    ids, t = await real_sensors(bus, [172])
+    assert hass.states.get(ids[172]).state == "unknown" and bus.reads == []
+    with pytest.raises(RegisterNotLive):
+        await t.read_fresh(172, 1, max_age_s=10, timeout_s=0.5)
+    assert bus.reads == [172]                                                # była prośba o odczyt (jedna)
+    assert await t.read_fresh(172, 1, max_age_s=10, timeout_s=5) == [0b101]  # druga: stempel po bazie
 
 
-async def test_read_fresh_on_a_restored_real_sensor_not_yet_polled(hass: HomeAssistant, modbus_classes):
+async def test_read_fresh_on_a_restored_real_sensor_not_yet_polled(hass: HomeAssistant, real_sensors):
     """Stan odtworzony po restarcie HA (świeży stempel, wartość sprzed restartu) jest nieżywy: `read_fresh`
     prosi o odczyt i zwraca słowo z magistrali, nie odtworzone."""
-    from pytest_homeassistant_custom_component.common import mock_restore_cache_with_extra_data
-
     from homeassistant.core import State
+    from pytest_homeassistant_custom_component.common import mock_restore_cache_with_extra_data
 
     mock_restore_cache_with_extra_data(hass, [(State("sensor.volcast_reg_172", "1"),
                                                {"native_value": 1, "native_unit_of_measurement": None})])
     bus = _Bus({172: 0b101})
-    ids = await _real_sensors(hass, modbus_classes, bus, [172])
-    t = HaModbusTransport(hass, HaModbusConfig(hub="deye_hub", device_address=1, registers=ids))
+    ids, t = await real_sensors(bus, [172])
     assert hass.states.get(ids[172]).state == "1" and bus.reads == []        # odtworzone, nie z magistrali
-    bus.event_connected.set()                                                # hub połączony
-    got = await t.read_fresh(172, 1, max_age_s=10, timeout_s=5)
-    assert got == [0b101] and bus.reads
-    await t.close()
-    await _stop(bus)
+    assert await t.read_fresh(172, 1, max_age_s=10, timeout_s=5) == [0b101] and bus.reads
 
 
-async def test_writer_keeps_owner_bit_on_a_real_slow_sensor(hass: HomeAssistant, modbus_classes, monkeypatch):
+async def test_read_fresh_recovers_a_real_sensor_gone_unavailable(hass: HomeAssistant, real_sensors, monkeypatch):
+    """Przejściowy błąd magistrali → czujnik `unavailable`; po powrocie magistrali `read_fresh` prosi o odczyt
+    (liczba odczytów rośnie) i zwraca słowo — bez czekania na `scan_interval` 300 s."""
+    from custom_components.volcast.core.transports import ha_modbus
+    # pierwsze `read_fresh` (baza żywości) też zapisało prośbę o odczyt — wyłączamy 50-sekundowy próg ponowień,
+    # by sprawdzić samo odświeżenie czujnika `unavailable`
+    monkeypatch.setattr(ha_modbus, "FRESH_NO_VALUE_REFRESH_S", 0.0)
+    bus = _Bus({172: 0b1})
+    ids, t = await real_sensors(bus, [172])
+    await _poll_once(hass, bus)
+    assert await t.read_fresh(172, 1, max_age_s=10, timeout_s=5) == [0b1]
+    bus.fail = True
+    await hass.services.async_call("homeassistant", "update_entity", {"entity_id": ids[172]}, blocking=True)
+    assert hass.states.get(ids[172]).state == "unavailable"
+    bus.fail, bus.bank[172] = False, 0b11
+    n = len(bus.reads)
+    assert await t.read_fresh(172, 1, max_age_s=10, timeout_s=5) == [0b11] and len(bus.reads) == n + 1
+
+
+async def test_writer_keeps_owner_bit_on_a_real_slow_sensor(hass: HomeAssistant, real_sensors, monkeypatch):
     """Obcy bit (1) ustawiony w symulatorze po ostatnim odpytaniu: pisarz odświeża czujnik przed zapisem,
     zapisuje nasz bit 0 i bit właściciela zostaje."""
     from custom_components.volcast.core.modbus import writer as writer_mod
@@ -347,24 +378,18 @@ async def test_writer_keeps_owner_bit_on_a_real_slow_sensor(hass: HomeAssistant,
     from custom_components.volcast.core.write_sequence import OK
 
     bus = _Bus({172: 0})
-    ids = await _real_sensors(hass, modbus_classes, bus, [172])
+    ids, t = await real_sensors(bus, [172])
 
     async def write_register(call):
         d = call.data
-        value = d["value"][0] if isinstance(d["value"], list) else d["value"]
-        bus.bank[d["address"]] = value
-        # prawdziwy hub nie zapisuje stanu czujnika; odczyt zwrotny dostaje świeże słowo z `update_entity`
+        bus.bank[d["address"]] = d["value"][0] if isinstance(d["value"], list) else d["value"]
     hass.services.async_register("modbus", "write_register", write_register)
-    t = HaModbusTransport(hass, HaModbusConfig(hub="deye_hub", device_address=1, registers=ids))
     await _poll_once(hass, bus)
-    import asyncio
-    monkeypatch.setattr(writer_mod, "PRE_WRITE_MAX_AGE_S", 0.1)             # test nie czeka 10 s na „stary” stan
-    await asyncio.sleep(0.4)
+    monkeypatch.setattr(writer_mod, "PRE_WRITE_MAX_AGE_S", 0.1)             # próg zamiast 10 s oczekiwania
+    await _age(0.15)                                                         # ostatnie odpytanie > progu
     bus.bank[172] = 0b10                                                     # właściciel po ostatnim odpytaniu
     n = len(bus.reads)
     profile = load_builtin("deye-sg")
     w = RegisterWriter(RegisterClient(t, profile), profile)
     assert await w.async_write(RegisterWrite("tou.1.grid_charge", 172, 1)) == OK
     assert bus.bank[172] == 0b11 and len(bus.reads) > n                      # odświeżone przed zapisem
-    await t.close()
-    await _stop(bus)
