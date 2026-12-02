@@ -238,6 +238,7 @@ def _merge_report(rep: GroupReport, part: GroupReport) -> None:
     rep.actual.update(part.actual)
     rep.held += [k for k in part.held if k not in rep.held]
     rep.ambiguous += [k for k in part.ambiguous if k not in rep.ambiguous]
+    rep.not_sent += [k for k in part.not_sent if k not in rep.not_sent]
     rep.restored += part.restored
     rep.restore_failed += part.restore_failed
     rep.restore_held += part.restore_held
@@ -588,9 +589,14 @@ class VolcastExecutor:
             if direct is not None:
                 if not await direct.async_identity_ok():
                     return None
-                rd = await self._fresh_direct_reading(rd)
+                # Hub HA (okna czasowe): słowo programu do ponownego zapisu ze świeżego bloku programów — sam
+                # wystarcza (słowa po naszym zapisie z definicji, nowy odczyt); odczyt „po zapisie” liczony z wieku
+                # telemetrii nic tu nie dodaje.
+                rd = await (self._fresh_tou_reading() if self._hub_tou else self._fresh_direct_reading(rd))
                 if rd is None:
                     return None
+                if self._state.plan_only or self._writes_halted:
+                    return None                       # zmiana w trakcie czekania na odczyt — bez zapisu
             if self._profile.control_model == "time_window":
                 writes, current = self._tou_control_write(rd), None
             else:
@@ -1839,25 +1845,34 @@ class VolcastExecutor:
             decision = replace(decision, status=IDLE, reason="owner_kept")
         return decision
 
-    def _note_drift(self, rd: Reading, now_mono: float) -> bool:
+    def _note_drift(self, rd: Reading, now_mono: float, *, fresh_tou: bool = False) -> bool:
         """Raz na cykl i raz na odczyt: ZMIANA wartości na urządzeniu względem naszego ostatniego zapisu.
 
         Ta sama, trwająca wartość liczy się raz (do naszego następnego zapisu). Przejęcie (drugi rozjazd
         w 30 min przy niezmienionym planie) czyni wartość właściciela punktem odniesienia klucza —
         kolejne przejęcie tylko przy NOWEJ zmianie; klucz nie jest pisany, dopóki plan nie zmieni
         jego wartości. True = przejęcie.
+
+        `fresh_tou` — odczyt z odświeżonym blokiem programów (hub HA, `_fresh_tou_reading`): tylko pola
+        programów i włącznik, bez progu „raz na odczyt” i bez bariery wieku odczytu — wiek obrazu liczy sama
+        telemetria, a słowa programów są świeże z definicji (każdy ciągły blok ≤ 10 s w chwili swojego
+        sprawdzenia, cały blok najwyżej ~20 s; zapisane rejestry zawsze po zapisie).
         """
         reading = rd.source
-        if reading is None or reading.at_mono == self._drift_seen:
+        if reading is None:
             return False
-        self._drift_seen = reading.at_mono
+        if not fresh_tou:
+            if reading.at_mono == self._drift_seen:
+                return False
+            self._drift_seen = reading.at_mono
         drift = self._direct.drift
-        if not drift.usable(reading.at_mono):
+        if not fresh_tou and not drift.usable(reading.at_mono):
             return False
         memory = self._memory
         model = self._profile.control_model
-        drifted = drifted_keys(memory.last_written, reading.device)
-        for key in [k for k in self._drift_values if k not in drifted]:
+        in_scope = _is_tou_key if fresh_tou else (lambda _k: True)
+        drifted = tuple(k for k in drifted_keys(memory.last_written, reading.device) if in_scope(k))
+        for key in [k for k in self._drift_values if in_scope(k) and k not in drifted]:
             del self._drift_values[key]            # wartość wróciła do naszej — epizod skończony
         taken = False
         for key in drifted:
@@ -1973,21 +1988,73 @@ class VolcastExecutor:
         fresh = await self._direct.conn.async_read_fresh(self._last_write_end)
         return self.io.read(self._utcnow()) if fresh is not None else None
 
+    @property
+    def _writes_halted(self) -> bool:
+        """Zatrzymanie, wyłączenie, `freeze` albo wycofanie profilu — żaden zapis planu ani drabiny (jak
+        `_unless_stopping`); sprawdzane znowu po każdym czekaniu na świeży odczyt."""
+        return self._frozen or self._stopped or self._withdrawn or self._disabled
+
+    @property
+    def _hub_tou(self) -> bool:
+        """Okna czasowe przez hub `modbus` HA: słowa programów w odczycie cyklu mogą być sprzed minut."""
+        return (self._direct is not None and self._profile is not None
+                and self._profile.control_model == "time_window"
+                and getattr(self._direct.conn, "hub_mode", False) is True)
+
+    async def _fresh_tou_reading(self) -> Reading | None:
+        """Hub HA: odczyt ze świeżym blokiem programów i włącznika (`async_read_tou_fresh`); None = brak —
+        bez decyzji o zapisie programów na tym odczycie."""
+        fresh = await self._direct.conn.async_read_tou_fresh()
+        if fresh is None:
+            return None
+        rd = self.io.read(self._utcnow())
+        return rd if rd.source is fresh else None
+
     # ── okna czasowe (tryb bezpośredni) ───────────────────────────────────
-    async def _tou_tick(self, rd: Reading, gates: Gates, tele: Telemetry, now_mono: float, now_utc) -> None:
-        if rd.source is None:
-            self._finish(CycleDecision(BLOCKED, "no_reading"))
-            return
+    def _tou_decision(self, rd: Reading, gates: Gates, tele: Telemetry, now_mono: float, now_utc):
         snap = self._state.tou_snapshot
         d = decide_tou_cycle(profile=self._profile, schedule=self.executed_schedule(now_utc), now_utc=now_utc,
                              now_mono=now_mono,
                              tz=self._tz(), tele=tele, limits=Limits(rated_power_w=float(self._rated_power() or 0.0)),
                              reading=rd.source, gates=gates, memory=self._memory,
                              owner_word=snap["tou_word"] if snap else None)
-        self._remember_soc(d, tele.soc, now_mono)
         self._forget_changed(d.flat)
         d = self._tou_without_owner_held(d, rd.source, gates, now_mono)
-        d = self._gate_write(d)
+        return d, self._gate_write(d)
+
+    async def _tou_tick(self, rd: Reading, gates: Gates, tele: Telemetry, now_mono: float, now_utc) -> None:
+        if rd.source is None:
+            self._finish(CycleDecision(BLOCKED, "no_reading"))
+            return
+        raw, d = self._tou_decision(rd, gates, tele, now_mono, now_utc)
+        self._remember_soc(raw, tele.soc, now_mono)
+        if d.status == WRITE and self._hub_tou:
+            # Hub HA: przed zapisem świeży blok programów (cykl bez zapisu nie odświeża niczego). Najpierw obca
+            # zmiana widoczna dopiero w nim (przejęcie = pauza, koniec cyklu), potem decyzja liczona od nowa na
+            # nim przez te same bramki; migawka przy przejęciu i słowa ramek — z niego. Telemetria (`tele`)
+            # zostaje z cyklu: świeży odczyt ma ją taką samą albo nowszą, a strażnik skoku SoC liczy od próbki
+            # cyklu.
+            fresh = await self._fresh_tou_reading()
+            if self._writes_halted:
+                # Wycofanie, `freeze` albo zatrzymanie w trakcie czekania (do ~20 s): żaden zapis planu.
+                d = replace(d, status=BLOCKED, reason="gates_changed", writes=[])
+                self._finish(d)
+                return
+            if fresh is None:
+                d = replace(d, status=BLOCKED, reason="tou_refresh_failed", writes=[])
+                self._finish(d)
+                await self._after_direct_cycle(d)
+                return
+            taken = self._note_drift(fresh, now_mono, fresh_tou=True)
+            if self._sync_tou_written() or taken:
+                await self._async_save("control state")
+            if taken:
+                d = replace(d, status=BLOCKED, reason="paused", writes=[])
+                self._finish(d)
+                await self._after_direct_cycle(d)
+                return
+            rd = fresh
+            _raw, d = self._tou_decision(rd, gates, tele, now_mono, now_utc)
         if d.status == WRITE and not self._state.owned:
             d = await self._async_take_tou_ownership(d, rd)
             if d.status == WRITE and not self._gates_open():
@@ -2103,7 +2170,9 @@ class VolcastExecutor:
 
     async def _tou_restore_after_failure(self, *, record_decision: bool = True) -> None:
         """Przerwana sekwencja: od razu programy właściciela z migawki (własność zostaje)."""
-        rd = await self._fresh_direct_reading(self.io.read(self._utcnow()))
+        rd = self.io.read(self._utcnow())
+        if not self._hub_tou:                  # hub: świeży blok programów bierze sam `_run_tou_restore`
+            rd = await self._fresh_direct_reading(rd)
         report = await self._run_tou_restore(rd) if rd is not None else None
         done = report is not None and self._tou_restore_complete(report)
         if done:
@@ -2117,7 +2186,14 @@ class VolcastExecutor:
 
     async def _run_tou_restore(self, rd: Reading) -> TouReport | None:
         """Powrót do programów właściciela (albo bazowych bez migawki); klucze przejęte przez właściciela
-        zostają jego. None = brak świeżego odczytu programów."""
+        zostają jego. None = brak świeżego odczytu programów.
+
+        Hub HA: o tym, co jest właściciela (`restore_skips`) i co pisać, rozstrzyga świeży blok programów —
+        odczyt cyklu bywa sprzed minut; bez niego żadnej ramki (ponowienie w następnym cyklu)."""
+        if self._hub_tou:
+            rd = await self._fresh_tou_reading()
+            if rd is None:
+                return None
         reading = rd.source
         if reading is None:
             return None
@@ -2286,6 +2362,7 @@ class VolcastExecutor:
         rep.failed += first.failed
         rep.unsupported += first.unsupported
         rep.ambiguous += first.ambiguous
+        rep.not_sent += first.not_sent
         rep.errors.update(first.errors)
         pre = [w for w in decision.writes if w.key != "mode" and w.key not in _POWER_KEYS]
         steps = (pre, [w for w in decision.writes if w.key == "mode"], None)
@@ -2766,6 +2843,13 @@ class VolcastExecutor:
                     self._conflict_issue_open = True
                     self._create_issue(self._conflict_issue_id, "direct_conflict", {"reason": refused})
                 self._finish(CycleDecision(BLOCKED, reason))
+                return
+            if self._hub_tou:
+                # Hub HA: o powrocie rozstrzyga świeży blok programów (`_run_tou_restore`; słowa po naszym zapisie
+                # z definicji) — odczyt „po zapisie” liczony z wieku telemetrii nic tu nie dodaje.
+                if self._state.tou_snapshot is None:
+                    self._snapshot_lost()
+                await self._restore_tou(rd)
                 return
             fresh = await self._fresh_direct_reading(rd)
             if fresh is None:

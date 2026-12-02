@@ -393,3 +393,38 @@ async def test_separated_tries_apply_to_separator_too(goodwe_profile):
     with pytest.raises(RequestTimeout):
         await client._separated((47000, 1, 3), [0.0], tries=1)
     assert client.transport.tries_seen == [1]                            # separator: jedna próba, blok nietknięty
+
+
+class _RecordingFake:
+    """Transport atrapa zapisujący żądane bloki; `gapless_reads` jak hub `modbus` HA."""
+
+    def __init__(self, *, gapless: bool | None = None):
+        from custom_components.volcast.core.transports.base import TransportConfig
+        self.cfg = TransportConfig(kind="modbus_tcp", host="127.0.0.1", port=502, unit=1,
+                                   timeout_s=2.0, read_tries=3)
+        if gapless is not None:
+            self.gapless_reads = gapless
+        self.reads: list[tuple[int, int]] = []
+
+    async def read(self, addr, count, *, tries=None, **kw):
+        self.reads.append((addr, count))
+        return [0] * count
+
+
+@pytest.mark.asyncio
+async def test_gapless_transport_reads_no_gap_words(deye_profile):
+    # hub HA: tylko słowa kluczy — bez 147 i 160–165 (dziury w bloku programów) ani 589
+    fake = _RecordingFake(gapless=True)
+    await RegisterClient(fake, deye_profile).read_state()
+    words = {a for s, n in fake.reads for a in range(s, s + n)}
+    assert not words & {147, *range(160, 166), 589}
+    assert {(146, 1), (148, 12), (166, 12)} <= set(fake.reads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gapless", [None, False])
+async def test_transport_without_gapless_reads_keeps_merged_blocks(deye_profile, gapless):
+    # TCP/Solarman: plan bez zmian — blok programów scalony przez dziury
+    fake = _RecordingFake(gapless=gapless)
+    await RegisterClient(fake, deye_profile).read_state()
+    assert (146, 32) in fake.reads and (587, 5) in fake.reads

@@ -18,6 +18,7 @@ falowniku zostaje wtedy stary tryb z nową mocą — standby honoruje ją jako n
    poprzedniej mocy kolejność grupy daje wtedy pomniejszoną wersję zamówionej komendy;
    przy mocy nieznanej (tryb pierwszy) nowy tryb pracuje na nieznanej, starej nastawie —
    świadomy kompromis. Następny cykl odczytuje urządzenie i poprawia brakujący klucz.
+   ERROR bez wysłanej ramki (`NOT_SENT`) nie jest niejednoznaczny — pierwszy wraca jak po odmowie.
 
 Po nieudanym cofnięciu — przy znanej poprzedniej mocy — zostaje najwyżej pomniejszona
 wersja zamówionej komendy (nowy tryb na mniejszej, starej mocy albo stary tryb na
@@ -35,7 +36,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence, TypeVar
 
-from ..write_sequence import ERROR, OnException, WriteReport, async_run_writes, run_writes
+from ..write_sequence import ERROR, OnException, WriteReport, async_run_writes, is_not_sent, run_writes
 
 GROUP_KEYS = ("mode", "power_w")
 
@@ -51,7 +52,8 @@ class GroupReport(WriteReport):
     restore_failed: list[str] = field(default_factory=list)
     # klucze zostawione bez cofnięcia, bo błąd drugiego członka był niejednoznaczny
     restore_held: list[str] = field(default_factory=list)
-    # klucze nieudane (także nieudane cofnięcie) z wynikiem ERROR — zapis mógł dojść
+    # klucze nieudane (także nieudane cofnięcie) z wynikiem ERROR po wysłanej ramce — zapis mógł dojść;
+    # ERROR bez ramki — w `not_sent`
     ambiguous: list[str] = field(default_factory=list)
     group_skipped: bool = False
 
@@ -121,7 +123,9 @@ def _plan(writes: Sequence, restore: Mapping[str, object], ambiguous_safe: Colle
     if group[1].key in second.written:
         return rep
     key = group[0].key
-    if outcomes.get(group[1].key) == ERROR and key not in ambiguous_safe:
+    second_out = outcomes.get(group[1].key)
+    # ERROR bez ramki (`NOT_SENT`): drugi na pewno nie doszedł — cofnięcie pierwszego bezpieczne
+    if second_out == ERROR and not is_not_sent(second_out) and key not in ambiguous_safe:
         rep.restore_held.append(key)      # drugi mógł dojść — cofnięcie mogłoby być groźne
         return rep
     undo = restore.get(key)
@@ -139,8 +143,10 @@ def _plan(writes: Sequence, restore: Mapping[str, object], ambiguous_safe: Colle
 
 
 def _with_ambiguous(rep: GroupReport, outcomes: Mapping[str, str]) -> GroupReport:
-    rep.ambiguous = [k for k in dict.fromkeys([*rep.failed, *rep.restore_failed])
-                     if outcomes.get(k) == ERROR]
+    """Niejednoznaczne = ostatni wynik klucza ERROR po wysłanej ramce; ERROR bez ramki → `not_sent`."""
+    keys = list(dict.fromkeys([*rep.failed, *rep.restore_failed]))
+    rep.ambiguous = [k for k in keys if outcomes.get(k) == ERROR and not is_not_sent(outcomes.get(k))]
+    rep.not_sent = [k for k in keys if is_not_sent(outcomes.get(k))]
     return rep
 
 

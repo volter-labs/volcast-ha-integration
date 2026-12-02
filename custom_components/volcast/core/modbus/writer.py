@@ -6,7 +6,8 @@ Odczyt przed zapisem (ramka FC 3 — na GoodWe UDP dwie — bez kosztu NVM) pozw
 od „ustawił inaczej”. Odmowa (DENIED) to WYŁĄCZNIE prawdziwa odmowa urządzenia: ramka zapisu
 poszła, urządzenie odpowiedziało, a rejestr został bez zmian. Wszystko, co nie wysłało zapisu
 (nieudany odczyt przed zapisem, adres spoza profilu), to ERROR — chwilowa awaria nie może
-zostać zapamiętana jako odmowa (rdzeń wstrzymuje ponowienie odmówionej prośby).
+zostać zapamiętana jako odmowa (rdzeń wstrzymuje ponowienie odmówionej prośby). Taki ERROR ma postać
+`NOT_SENT` (równy ERROR): sekwencje i pamięć nie traktują go jak zapisu, który mógł dojść.
 
 „Odczyt” w tabeli to odczyt PO ponowieniach: każdy odczyt (przed zapisem i zwrotny), który
 nie dostał odpowiedzi (cisza, zerwanie, wyjątek Modbus ≠ 2), jest ponawiany najwyżej
@@ -38,7 +39,7 @@ nie wysłano. Wyjątek 2 na bloku to nie werdykt o rejestrze — odczyt wraca do
 | echo                      | odczyt zwrotny                 | wynik |
 |---------------------------|--------------------------------|-------|
 | —  (odczyt przed: wyjątek 2, na UDP potwierdzony) | —    | UNSUPPORTED (nic nie wysłano, bez ponowień) |
-| —  (odczyt przed: brak / niezgodny) | —                    | ERROR (nic nie wysłano) |
+| —  (odczyt przed: brak / niezgodny) | —                    | ERROR (nic nie wysłano: `NOT_SENT`) |
 | wyjątek 2                 | —                              | UNSUPPORTED |
 | dowolne                   | = zamówiona                    | OK |
 | dowolne                   | brak                           | ERROR |
@@ -61,6 +62,14 @@ jest w żądanym stanie według tego świeżego odczytu, nie jest wysyłany (OK 
 temu wyłączenie przed przepisaniem programów jest zawsze w sekwencji, a kosztuje ramkę tylko
 wtedy, gdy harmonogram naprawdę działa. `tou_word` to surowe słowo włącznika (powrót do słowa
 właściciela, bez składania bitów).
+
+Hub Home Assistanta (`ha_modbus`) nie czyta ramką, tylko stan czujnika, który bywa odpytywany co kilka minut.
+Dlatego odczyt przed zapisem — dla każdego zapisu: planu, powrotu do bazy, wyłączenia harmonogramu i zapisu
+warunkowego `only_from` — czyta słowa ze stanów nie starszych niż `PRE_WRITE_MAX_AGE_S` (`read_fresh`;
+starszy czujnik dostaje jedno `update_entity`, czekanie najwyżej `PRE_WRITE_REFRESH_TIMEOUT_S`). Wymaganie
+żyje tylko w tym wywołaniu (równoległe odpytanie cyklu go nie zdejmie). Brak świeżego stanu → ERROR, nic nie
+wysłano, bez ponowień odczytu. Odczyt zwrotny świeżości nie żąda: transport sam czeka na stan stemplowany
+po zapisie.
 
 Ponowną wysyłkę (tylko UDP, przy całkowitej ciszy) i reset kanału po przekroczeniu czasu
 robi transport — odczyt zwrotny (i każde jego ponowienie) idzie świeżym kanałem. Odczyt
@@ -96,7 +105,7 @@ from ..registers import RegisterError, RegisterWrite, join_words, write_layout, 
 from ..transports.base import ModbusException, TransportError
 from ..transports.modbus_frames import FC_WRITE_MULTIPLE
 from ..transports.stream import StreamTransport
-from ..write_sequence import DENIED, ERROR, OK, OK_ADJUSTED, UNSUPPORTED, AdjustedOutcome
+from ..write_sequence import DENIED, ERROR, NOT_SENT, OK, OK_ADJUSTED, UNSUPPORTED, AdjustedOutcome
 from .blocks import make_block
 from .client import RegisterClient
 from .views import key_views, needs_disambiguation, pick_view, prev_read_count, separator_blocks
@@ -115,6 +124,16 @@ READ_RETRY_FALLBACK_S = 1.1            # transport nieznany: ≥ domyślne backo
 _RECONNECT_MARGIN_S = 0.1              # zapas ponad czekanie transportu strumieniowego
 # Ponowne odczyty zwrotne po odczekaniu, zanim wartość sprzed zapisu stanie się odmową.
 READBACK_SETTLE_READS = 2
+# Transport ze stanem czujników zamiast ramki (hub HA, `read_fresh`): słowo przed zapisem ze stanu nie
+# starszego niż tyle sekund. Czujnik programu bywa odpytywany co 300 s — bez wymuszenia odczyt-modyfikacja-
+# zapis złożyłby słowo sprzed zmiany właściciela (jego bity nadpisane), a zapis warunkowy powrotu
+# rozstrzygałby na starej wartości. 10 s: dłużej niż jedno odpytanie huba, krócej niż reakcja człowieka.
+PRE_WRITE_MAX_AGE_S = 10.0
+# Najdłuższe czekanie na to odświeżenie (osobno od `readback_timeout_s` odczytu zwrotnego, 65 s). Hub HA
+# obsługuje `update_entity` pod swoim zamkiem: jeden odczyt to ułamek sekundy, kolejka czujników — kilka
+# sekund. 5 s mieści odczyt przed zapisem, ramkę i jej wysłanie w budżecie zatrzymania (STOP_WRITE_TIMEOUT_S,
+# 10 s, z czekaniem na zamek pisarza); dłużej = hub nie odpowiada — ERROR bez ramki, ponowienie w cyklu.
+PRE_WRITE_REFRESH_TIMEOUT_S = 5.0
 # Zapis warunkowy (`only_from`): świeży odczyt przed zapisem pokazał wartość spoza dozwolonych —
 # nic nie wysłano (np. tryb zmieniony przez właściciela od ostatniego odpytania). Dla wykonawcy
 # grupowego to porażka bez niejednoznaczności (nie ERROR — rejestr na pewno nietknięty).
@@ -245,6 +264,7 @@ class RegisterWriter:
         self._rb_seen = False
         self._rb_read: int | None = None
         self._rb_expected: int | None = None          # słowo faktycznie wysłane (po scaleniu bitów)
+        self._attempted = False                       # w tym wywołaniu poszła (albo mogła pójść) ramka zapisu
         self.profile = profile
         # Wyjątek 2 w odpowiedzi na ZAPIS (odczyt rejestru działa): bez potwierdzenia nie jest werdyktem.
         # Pierwszy raz rozstrzyga odczyt zwrotny (nietknięty → DENIED, zapisany → OK), dopiero powtórka
@@ -293,15 +313,22 @@ class RegisterWriter:
             async with self._lock:
                 self._budgeted = budgeted              # pod zamkiem pisarza — jeden zapis naraz
                 self._rb_seen, self._rb_read, self._rb_expected = False, None, None
+                self._attempted = False
                 out = await self._write(w, skip_equal=skip_equal, only_from=only_from)
                 if out in (OK, OK_ADJUSTED):
                     self._illegal_once.discard(w.key)
                 self._report(w, out)
-                return out
+                return self._unsent(out)
         except Exception as err:  # noqa: BLE001 — pisarz nie rzuca; zapis niepewny
             _LOGGER.warning("direct write of %s failed: %s", w.key, type(err).__name__)
             self._report(w, ERROR)             # tylko po wysłanej ramce (`_rb_seen`); sam wynik się nie zmienia
-            return ERROR
+            return self._unsent(ERROR)
+
+    def _unsent(self, out: str) -> str:
+        """ERROR, zanim ramka zapisu w ogóle poszła do transportu → `NOT_SENT` (równy ERROR): rejestr na pewno
+        nietknięty, więc to ani wynik niepewny, ani odmowa. Próba wysłania (także zakończona błędem łącza)
+        zostawia zwykły ERROR — zapis mógł dojść."""
+        return NOT_SENT if out == ERROR and not self._attempted else out
 
     async def _write(self, w: RegisterWrite, *, skip_equal: bool = False,
                      only_from: Collection[int] | None = None) -> str:
@@ -386,6 +413,7 @@ class RegisterWriter:
         return self._judge(w, before, back)
 
     async def _send(self, w: RegisterWrite) -> str:
+        self._attempted = True                 # od tej chwili zapis mógł dojść (ERROR = wynik niepewny)
         gate = self._may_resend is not None and self._budgeted     # powrót do bazy — bez bramki budżetu
         extra = {"may_resend": lambda: self._resend_ok(w.key)} if gate else {}
         if w.unit_id is not None:
@@ -480,7 +508,12 @@ class RegisterWriter:
         (nieaktualna albo obca odpowiedź jednego z nich daje inne słowo) — inaczej `_Unconfirmed`
         (ERROR, nic nie wysłano). Wyjątek 2 jest ostateczny (UNSUPPORTED) dopiero, gdy powtórzy się
         w odczycie samego rejestru po bloku rozdzielającym z poprawną odpowiedzią; wartość w tym
-        odczycie albo wyjątek 2 tylko w drugim odczycie → `_Unconfirmed`."""
+        odczycie albo wyjątek 2 tylko w drugim odczycie → `_Unconfirmed`.
+
+        Transport z `read_fresh` (hub HA): jeden świeży odczyt (`_read_fresh`), bez ponowień pisarza."""
+        read_fresh = getattr(self.client.transport, "read_fresh", None)
+        if callable(read_fresh):
+            return await self._read_fresh(w, read_fresh)
         if not self._disambiguate:
             return await self._read(w)
         try:
@@ -500,6 +533,18 @@ class RegisterWriter:
         if second != first:
             raise _Unconfirmed("pre-write reads disagree")
         return first
+
+    async def _read_fresh(self, w: RegisterWrite, read_fresh) -> int:
+        """Słowa klucza ze stanów czujników nie starszych niż `PRE_WRITE_MAX_AGE_S` (transport sam prosi
+        o odświeżenie i czeka najwyżej `PRE_WRITE_REFRESH_TIMEOUT_S`). Wymaganie należy do tego wywołania —
+        równoległe odpytanie cyklu go nie zdejmie. Każdy błąd, także `RequestTimeout`, jest ostateczny dla
+        klucza (ERROR, nic nie wysłano): czekanie już było w transporcie, a ponowienie wydłużyłoby
+        zatrzymanie ponad budżet; następny cykl spróbuje znowu."""
+        words = await read_fresh(w.addr, w.count, max_age_s=PRE_WRITE_MAX_AGE_S,
+                                 timeout_s=PRE_WRITE_REFRESH_TIMEOUT_S, unit=w.unit_id)
+        if w.count == 1:
+            return words[0]
+        return join_words(list(words[:w.count]), w.word_order)
 
     async def _read(self, w: RegisterWrite) -> int:
         """Odczyt jednego rejestru z ograniczonym ponowieniem (tylko odczyt, nigdy zapis).

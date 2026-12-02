@@ -239,7 +239,7 @@ async def test_hub_target_starts_without_a_socket_and_reads_the_sensor_image(mak
 @pytest.mark.asyncio
 async def test_incomplete_register_map_refuses_control_and_retries(make_hass, issues):
     h = HubHarness(make_hass)
-    h.hub.remove_sensor(589)                                # słowo bloku SoC bez czujnika: blok nieczytelny
+    h.hub.remove_sensor(590)                                # słowo wymagane bez czujnika: blok nieczytelny
     sleeps = []
 
     async def no_wait(delay):
@@ -248,9 +248,9 @@ async def test_incomplete_register_map_refuses_control_and_retries(make_hass, is
     try:
         await h.conn.async_start()
         assert h.conn.refused() == "ha_modbus_map" and h.conn.client is None
-        assert 589 in h.conn.map_report.missing and not h.conn.map_report.ok
+        assert 590 in h.conn.map_report.missing and not h.conn.map_report.ok
         assert not h.io.identity_confirmed()
-        h.hub.add_sensor(589, "sensor.volcast_reg_589")      # użytkownik dodał czujnik z fragmentu YAML
+        h.hub.add_sensor(590, "sensor.volcast_reg_590")      # użytkownik dodał czujnik z fragmentu YAML
         await h.conn._retry_task
         assert sleeps and h.conn.refused() is None and h.conn.identity == "confirmed"
     finally:
@@ -574,7 +574,7 @@ async def test_map_report_reaches_telemetry_and_diagnostics_without_entity_ids(m
     from custom_components.volcast.control.telemetry import TelemetrySender
     from tests.control.test_telemetry_direct import Cloud, Executor, _hass
     h = HubHarness(make_hass)
-    h.hub.remove_sensor(589)
+    h.hub.remove_sensor(590)
     h.hass.data["sensor"].by_id["sensor.volcast_reg_588"] = SimpleNamespace(coordinator=object())  # slave_count
     try:
         await h.conn.async_start()
@@ -585,7 +585,7 @@ async def test_map_report_reaches_telemetry_and_diagnostics_without_entity_ids(m
                                  manual_map={}, grid_negate=False, limits=None, utcnow=lambda: TOU_NOW,
                                  direct=h.conn, direct_capabilities=None)
         block = sender._extra()["direct"]["map"]
-        assert 589 in block["missing"] and {"addr": 588, "cause": "slave_or_virtual_sensor"} in block["unsupported"]
+        assert 590 in block["missing"] and {"addr": 588, "cause": "slave_or_virtual_sensor"} in block["unsupported"]
         assert "sensor." not in json.dumps(block) and HUB not in json.dumps(block)
     finally:
         await h.close()
@@ -698,7 +698,7 @@ async def test_sensor_moved_to_another_device_while_running_stops_identity(make_
 @pytest.mark.asyncio
 async def test_map_refusal_raises_a_repair_with_addresses_and_causes_only(make_hass, issues):
     h = HubHarness(make_hass)
-    h.hub.remove_sensor(589)
+    h.hub.remove_sensor(590)
     h.hub.sensor(0)._device_address = 2
 
     async def no_wait(_delay):
@@ -709,8 +709,8 @@ async def test_map_refusal_raises_a_repair_with_addresses_and_causes_only(make_h
         raised = [(i, p) for i, k, p in issues.created if k == "ha_modbus_map"]
         assert raised and raised[0][0] == "ha_modbus_map_e1"
         text = raised[0][1]["registers"]
-        assert "589" in text and "0" in text and "sensor_other_device" in text and "sensor." not in text
-        h.hub.add_sensor(589, "sensor.volcast_reg_589")
+        assert "590" in text and "0" in text and "sensor_other_device" in text and "sensor." not in text
+        h.hub.add_sensor(590, "sensor.volcast_reg_590")
         h.hub.sensor(0)._device_address = UNIT
         await h.conn._retry_task
         assert h.conn.refused() is None and "ha_modbus_map_e1" in issues.deleted
@@ -818,6 +818,11 @@ async def test_restored_states_after_an_ha_restart_give_no_takeover_until_a_real
     for eid in list(h.hass.data["sensor"].by_id):    # start HA: encje z rejestru jako `unavailable` (zaślepka)
         h.hass.data["sensor"].by_id[eid] = HubSensor(int(eid.rsplit("_", 1)[1]))
         h.hass.states.set(eid, "unavailable", h.hub.utcnow())
+    update = h.hass.services.handlers[("homeassistant", "update_entity")]
+
+    async def not_connected(_data):                  # hub niepołączony: prośba o odpytanie nic nie czyta
+        return None
+    h.hass.services.handlers[("homeassistant", "update_entity")] = not_connected
     await h.start(raw=TOU_RAW)
     try:
         h.clock.advance(1.0)                         # dodanie encji: odtworzone słowa, świeży stempel
@@ -827,6 +832,7 @@ async def test_restored_states_after_an_ha_restart_give_no_takeover_until_a_real
         await h.ex.async_tick()
         assert h.conn.identity != "confirmed" and h.conn.reading is None
         assert not h.ex.owned and h.ex._state.tou_snapshot is None and h.service_writes() == []
+        h.hass.services.handlers[("homeassistant", "update_entity")] = update     # hub połączony
         await h.cycle()                              # pierwsze prawdziwe odpytanie huba
         await h.ex.async_tick()
         assert h.conn.identity == "confirmed" and h.ex.owned

@@ -66,8 +66,9 @@ def full_registry(required):
 
 
 def test_required_addresses_cover_read_write_identify(required):
-    # słowa bloków, które czytnik woła: poll (scalony przez dziury) + identyfikacja
-    for a in (0, 3, 4, 5, 6, 7, 20, 21, 534, 535, 587, 588, 589, 590, 591, 625, 653, 672, 673, *range(146, 178)):
+    # słowa bloków, które czytnik woła przez hub: poll (bez scalania przez dziury) + identyfikacja
+    tou = {146, *range(148, 160), *range(166, 178)}
+    for a in (0, 3, 4, 5, 6, 7, 20, 21, 534, 535, 587, 588, 590, 591, 625, 653, 672, 673, *tou):
         assert a in required, a
     assert 1 not in required and 8 not in required and 22 not in required
 
@@ -154,8 +155,8 @@ def test_sensor_check_exception_is_a_cause_not_a_crash(profile, required):
 def test_report_ranges_exclude_unsupported(profile, required):
     rep = build_register_map(make_hass(full_registry(required)), profile,
                              sensor_check=lambda e: NOT_MODBUS_PLATFORM if e == "sensor.r150" else None)
-    blk = next(b for b in rep.blocks if b.start == 146)
-    assert blk.missing == (150,) and (146, 32) not in rep.mapped_ranges and (587, 5) in rep.mapped_ranges
+    blk = next(b for b in rep.blocks if b.start == 148)
+    assert blk.missing == (150,) and (148, 12) not in rep.mapped_ranges and (587, 2) in rep.mapped_ranges
 
 
 def test_unregistered_modbus_sensors_found_by_platform(profile):
@@ -190,19 +191,19 @@ def test_telemetry_has_causes_and_addresses_only(profile, required):
 
 def test_required_equals_words_of_poll_blocks(profile, required):
     from custom_components.volcast.core.modbus.blocks import read_plan
-    for b in read_plan(profile):
+    for b in read_plan(profile, max_gap=0):
         assert set(range(b[0], b[0] + b[1])) <= required
-    assert {147, 160, 165, 589} <= required
+    assert not required & {147, *range(160, 166), 589}
 
 
 def test_ok_only_when_every_poll_block_is_readable(profile, required):
     r = full_registry(required)
     rep = build_register_map(make_hass(r), profile, sensor_check=lambda e: None)
     assert rep.ok and all(b.readable for b in rep.blocks)
-    del r.entities["sensor.r589"]                      # w bloku (587,5), poza polami profilu
+    del r.entities["sensor.r590"]                      # w bloku (590,2)
     rep = build_register_map(make_hass(r), profile, sensor_check=lambda e: None)
-    assert not rep.ok and rep.missing == (589,)
-    assert (587, 5) not in rep.mapped_ranges and (146, 32) in rep.mapped_ranges
+    assert not rep.ok and rep.missing == (590,)
+    assert (590, 2) not in rep.mapped_ranges and (587, 2) in rep.mapped_ranges and (148, 12) in rep.mapped_ranges
 
 
 @pytest.mark.asyncio
@@ -246,3 +247,65 @@ def test_strict_explicit_keys_and_leading_zero_unique_id():
     reg, bad = registers_from_explicit({146.7: "sensor.a", " 5": "sensor.b", True: "sensor.c", "7": "sensor.d"})
     assert reg == {7: "sensor.d"} and bad == 3
     assert _addr_from_unique_id("volcast_reg_0146") is None and _addr_from_unique_id("volcast_reg_0") == 0
+
+
+def test_hub_plan_splits_tou_block_without_gap_words(profile, required):
+    # hub czyta tylko słowa kluczy: program 146 | 148–159 | 166–177, bez nieużywanych 147 i 160–165
+    import custom_components.volcast.core.transports.ha_modbus_map as m
+    plan = [(s, n) for s, n, _fc, _u in m._plan(profile)]
+    assert [b for b in plan if 140 <= b[0] < 180] == [(146, 1), (148, 12), (166, 12)]
+    assert not required & {147, *range(160, 166)}
+
+
+def test_map_without_gap_sensors_is_ok(profile, required):
+    # konfiguracja bez czujników 147/160–165 (i 589) jest kompletna
+    assert not required & {147, *range(160, 166), 589}
+    rep = build_register_map(make_hass(full_registry(required)), profile, sensor_check=lambda e: None)
+    assert rep.ok and all(b.readable for b in rep.blocks)
+    assert {(146, 1), (148, 12), (166, 12)} <= set(rep.mapped_ranges)
+    # czujniki optional 102/108/109/128 dalej poza „wymaganymi”
+    assert not required & {102, 108, 109, 128}
+    assert set(rep.optional_missing) == {"battery_capacity_kwh", "bms_charge_current_max_a",
+                                         "bms_discharge_current_max_a", "grid_charge_current_max_a"}
+
+
+def _scan_sensor(addr, scan):
+    return SimpleNamespace(_hub=SimpleNamespace(name="deye_hub"), _device_address=1, _address=addr,
+                           _input_type="holding", _count=1, _scan_interval=scan, _data_type="uint16", _swap=None,
+                           _scale=1, _offset=0, _precision=0, _min_value=None, _max_value=None, _nan_value=None,
+                           _zero_suppress=None)
+
+
+def test_staleness_window_counts_only_telemetry_sensors(profile, required):
+    # program TOU 300 s, tożsamość 3600 s, nadmiarowy 147 (stary szablon) co 30 s, telemetria 30 s → 30 s
+    from custom_components.volcast.core.modbus.blocks import write_addresses
+    program = write_addresses(profile)
+    identity = {a for b in profile.modbus.identify_reads for a in range(b[0], b[0] + b[1])}
+    assert program <= required and identity <= required
+    reg, comp = full_registry(required), Component()
+    for a in sorted(required):
+        comp.ents[f"sensor.r{a}"] = _scan_sensor(a, 300 if a in program else 3600 if a in identity else 30)
+    reg.add("sensor.r147", f"{UNIQUE_ID_PREFIX}147")
+    comp.ents["sensor.r147"] = _scan_sensor(147, 30)
+    rep = build_register_map(make_hass(reg, comp), profile, device=("deye_hub", 1), sensor_check=lambda e: None)
+    assert rep.ok and rep.max_scan_s == 30
+
+
+def test_leftover_sensor_never_widens_the_staleness_window(profile, required):
+    # czujnik spoza wymaganych (np. 589 ze starszego szablonu) odpytywany rzadko nie poszerza okna
+    reg, comp = full_registry(required), Component()
+    for a in sorted(required):
+        comp.ents[f"sensor.r{a}"] = _scan_sensor(a, 30)
+    for a in (147, 160, 589):
+        reg.add(f"sensor.r{a}", f"{UNIQUE_ID_PREFIX}{a}")
+        comp.ents[f"sensor.r{a}"] = _scan_sensor(a, 900)
+    rep = build_register_map(make_hass(reg, comp), profile, device=("deye_hub", 1), sensor_check=lambda e: None)
+    assert rep.ok and rep.max_scan_s == 30
+
+
+def test_slow_telemetry_sensor_still_widens_the_staleness_window(profile, required):
+    reg, comp = full_registry(required), Component()
+    for a in sorted(required):
+        comp.ents[f"sensor.r{a}"] = _scan_sensor(a, 90 if a == 588 else 30)
+    rep = build_register_map(make_hass(reg, comp), profile, device=("deye_hub", 1), sensor_check=lambda e: None)
+    assert rep.ok and rep.max_scan_s == 90

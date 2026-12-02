@@ -14,17 +14,24 @@ na ile się da, wyłącznie publicznymi cechami: encje `sensor.*` bez wpisu w re
 `hass.data` nie ma po stronie wtyczki), więc to tylko wskazówka dla użytkownika: „dodaj `unique_id`”.
 Wykrycie jest „best effort” — zmiana wewnętrzności HA daje pustą listę, nie błąd.
 
-Poll blok zawierający niezmapowany rejestr kończy się w całości błędem (patrz `ha_modbus`), a plan odczytu
-scala klucze przez dziury (do 16 słów). Dlatego „wymagane” to słowa BLOKÓW, które czytnik naprawdę woła
-(`read_plan(profile)` + `modbus.identify_reads`), nie same pola profilu: `ok` gwarantuje czytelność każdego
+Poll blok zawierający niezmapowany rejestr kończy się w całości błędem (patrz `ha_modbus`). Przez hub czytnik
+planuje bez scalania przez dziury (`gapless_reads` transportu → `read_plan(max_gap=0)`), więc „wymagane” to słowa
+BLOKÓW, które czytnik naprawdę woła (`read_plan(profile, max_gap=0)` + `modbus.identify_reads`) — same słowa
+kluczy profilu, bez dziur między nimi (np. Deye 147 i 160–165 nie są potrzebne): `ok` gwarantuje czytelność każdego
 bloku. `blocks` mówi per blok, których słów brakuje; `mapped_ranges` to bloki w pełni czytelne.
 Bloki spoza obsługi transportu (rejestry input `fc: 4`, własny `unit_id`) są zgłaszane jako nieobsługiwane.
 
 Odczyty opcjonalne (`blocks.optional_plan`: rejestry tylko dla limitów chmury, np. Deye 102/108/109/128) nie
 są „wymagane” i nie wpływają na `ok`: klucz bez czujnika (albo z czujnikiem nieobsługiwanym) trafia do
 `optional_missing` — połączenie go nie odpytuje, limit po prostu nie powstaje. Czujnik nieobsługiwany pod
-adresem opcjonalnym nie trafia do `unsupported` (nie blokuje sterowania), a `scan_interval` czujników
-opcjonalnych nie wchodzi do `max_scan_s` (okno świeżości obrazu liczą tylko czujniki planu głównego).
+adresem opcjonalnym nie trafia do `unsupported` (nie blokuje sterowania).
+
+Okno świeżości obrazu (`max_scan_s` → zapas wieku odczytu dla encji i telemetrii) liczą wyłącznie czujniki słów,
+z których klient bierze wiek odczytu (`fresh_addresses`): bloki planu głównego bez dziur poza blokami samych słów
+zapisu (`blocks.write_only` — program TOU, włącznik). Nie liczą go czujniki programu, tożsamości (`identify_reads`
+nie ma w planie głównym), opcjonalne ani zmapowane spoza wymaganych (np. 147/160–165/589 ze starszych szablonów) —
+ich rzadkie odpytywanie nie poszerza okna. Słowo tożsamości, które jest też kluczem odczytu, liczy się (klient
+czyta je co cykl).
 
 Prywatność: `telemetry()` zawiera wyłącznie adresy i przyczyny (stałe z `ha_modbus`) oraz liczniki — nigdy
 entity_id ani nazwę huba. Pełny raport (`UnsupportedEntry.entity_id`, `unregistered_sensors`) jest dla UI
@@ -36,7 +43,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from ..modbus.blocks import block_fc, block_unit, optional_plan, read_plan
+from ..modbus.blocks import block_fc, block_unit, optional_plan, read_plan, write_addresses, write_only
 from ..registers import FC_HOLDING
 from .ha_modbus import CHECK_FAILED, MODBUS_DOMAIN, bus_sensor_problem, modbus_scan_s, modbus_sensor_problem
 
@@ -107,14 +114,14 @@ class MapReport:
 
 
 def _plan(profile) -> list[tuple[int, int, int, int | None]]:
-    """Bloki odczytu, które czytnik woła: (start, liczba, fc, unit) — poll + identyfikacja."""
-    out = [(b[0], b[1], block_fc(b), block_unit(b)) for b in read_plan(profile)]
+    """Bloki odczytu, które czytnik woła przez hub: (start, liczba, fc, unit) — poll bez dziur + identyfikacja."""
+    out = [(b[0], b[1], block_fc(b), block_unit(b)) for b in read_plan(profile, max_gap=0)]
     out += [(b[0], b[1], block_fc(b), block_unit(b)) for b in profile.modbus.identify_reads]
     return out
 
 
 def required_addresses(profile) -> frozenset[int]:
-    """Słowa wszystkich bloków odczytu (poll z dziurami scalonymi przez plan + identyfikacja). Rejestry zapisu
+    """Słowa wszystkich bloków odczytu (poll bez dziur + identyfikacja). Rejestry zapisu
     są w planie (odczyt zwrotny i obraz TOU), więc nie trzeba ich dodawać osobno."""
     return frozenset(a for start, n, _fc, _u in _plan(profile) for a in range(start, start + n))
 
@@ -201,6 +208,16 @@ def unregistered_modbus_sensors(hass) -> tuple[str, ...]:
         return ()
 
 
+def fresh_addresses(profile) -> frozenset[int]:
+    """Słowa, których czujniki wyznaczają wiek odczytu przez hub (jak `RegisterClient` z `image_at_mono`):
+    bloki planu głównego bez dziur poza blokami samych słów zapisu; plan bez telemetrii (teoretyczny) — wszystkie
+    jego bloki (klient bierze wtedy wiek z bloków zapisu)."""
+    plan = read_plan(profile, max_gap=0)
+    words = write_addresses(profile)
+    aged = [b for b in plan if not write_only(b, words)] or plan
+    return frozenset(a for b in aged for a in range(b[0], b[0] + b[1]))
+
+
 def _sensor_entity(hass, entity_id: str):
     component = hass.data.get("sensor") if isinstance(getattr(hass, "data", None), Mapping) else None
     return component.get_entity(entity_id) if component is not None else None
@@ -233,6 +250,7 @@ def build_register_map(hass, profile, *, explicit: Mapping[Any, Any] | None = No
     required = sorted(required_addresses(profile))
     optional = optional_plan(profile)
     optional_addrs = {a for _k, b in optional for a in range(b[0], b[0] + b[1])} - set(required)
+    fresh = fresh_addresses(profile)
     bad: list[UnsupportedEntry] = []
     scan_all: list[float | None] = []
     for addr in sorted(registers):
@@ -250,8 +268,8 @@ def build_register_map(hass, profile, *, explicit: Mapping[Any, Any] | None = No
                 why = f"{CHECK_FAILED}: {type(err).__name__}"
         if why is not None:
             bad.append(UnsupportedEntry(addr, registers[addr], why))
-        elif addr not in optional_addrs:
-            # czujniki opcjonalne (nastawy, rzadkie odpytywanie) nie poszerzają okna świeżości obrazu
+        elif addr in fresh:
+            # okno świeżości tylko z czujników telemetrii (program, tożsamość, opcjonalne, nadmiarowe — nie)
             scan_all.extend(scans)
     bad_addrs = {u.addr for u in bad}
     optional_missing = tuple(sorted({

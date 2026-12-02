@@ -12,14 +12,26 @@
 # Keep your existing sensors: these are additional. Each register needs exactly one `volcast_reg_<addr>` sensor.
 # You may use `device_address:` instead of `slave:` on current Home Assistant versions.
 # Signed values are decoded by Volcast from the raw word, so keep `uint16` for every register.
-# The list covers every register the Deye SG read plan needs: 51 required registers (a block with one
-# missing register is not read at all, and control does not start until all 51 are present) and 4 OPTIONAL
+# The list covers every register the Deye SG read plan needs: 43 required registers (a block with one
+# missing register is not read at all, and control does not start until all 43 are present) and 4 OPTIONAL
 # registers, 102, 108, 109 and 128 (battery capacity, max charge, max discharge and grid charge current
 # settings, read only). The optional ones only give the battery power limits sent to Volcast (low-voltage
 # units only); without them control works as before and Volcast uses the battery power from your settings.
 #
-# Bus load: 55 sensors polled every 30 s add roughly 1.8 requests per second on the RS485 bus (the 4 optional
-# sensors may use a longer `scan_interval`, e.g. 300: they hold settings that rarely change). Keep the
+# What Volcast may WRITE through your hub (everything else, including 102, 108, 109 and 128, is read only):
+#   * 146: bit 0 (schedule enable) and bits 1-7 (weekdays); other bits are preserved;
+#   * 148-153: time-of-use program start times; 154-159: program power; 166-171: program SoC;
+#   * 172-177: bit 0 (grid charge) and bit 5 (sell); other bits are preserved.
+#
+# Scan intervals: telemetry sensors (10) 30 s; time-of-use program sensors (25) 300 s; identity sensors (8)
+# 3600 s; the 4 optional sensors 300 s. Longer intervals are safe: right before it writes, and when it checks
+# the inverter identity, Volcast forces a fresh read of the program and identity sensors, so a longer interval
+# only delays noticing a change made outside Volcast (for example in the inverter vendor app). Telemetry stays at
+# 30 s because it drives the freshness check.
+#
+# Bus load: 47 sensors with these intervals add roughly 0.43 requests per second on the RS485 bus
+# (10/30 + 29/300 + 8/3600), about 76 % less than 55 sensors polled every 30 s. Upgrading from an older template:
+# sensors for registers 147, 160-165 and 589 are no longer needed; they are harmless and can be removed. Keep the
 # recorder small by excluding them (in configuration.yaml):
 #   recorder:
 #     exclude:
@@ -34,308 +46,259 @@ sensors:
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 3600
   - name: "Volcast reg 3"
     unique_id: volcast_reg_3
     address: 3
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 3600
   - name: "Volcast reg 4"
     unique_id: volcast_reg_4
     address: 4
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 3600
   - name: "Volcast reg 5"
     unique_id: volcast_reg_5
     address: 5
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 3600
   - name: "Volcast reg 6"
     unique_id: volcast_reg_6
     address: 6
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 3600
   - name: "Volcast reg 7"
     unique_id: volcast_reg_7
     address: 7
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 3600
   - name: "Volcast reg 20"
     unique_id: volcast_reg_20
     address: 20
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 3600
   - name: "Volcast reg 21"
     unique_id: volcast_reg_21
     address: 21
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 3600
   - name: "Volcast reg 102"
     unique_id: volcast_reg_102
     address: 102
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 108"
     unique_id: volcast_reg_108
     address: 108
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 109"
     unique_id: volcast_reg_109
     address: 109
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 128"
     unique_id: volcast_reg_128
     address: 128
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 146"
     unique_id: volcast_reg_146
     address: 146
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 147"
-    unique_id: volcast_reg_147
-    address: 147
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 148"
     unique_id: volcast_reg_148
     address: 148
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 149"
     unique_id: volcast_reg_149
     address: 149
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 150"
     unique_id: volcast_reg_150
     address: 150
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 151"
     unique_id: volcast_reg_151
     address: 151
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 152"
     unique_id: volcast_reg_152
     address: 152
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 153"
     unique_id: volcast_reg_153
     address: 153
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 154"
     unique_id: volcast_reg_154
     address: 154
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 155"
     unique_id: volcast_reg_155
     address: 155
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 156"
     unique_id: volcast_reg_156
     address: 156
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 157"
     unique_id: volcast_reg_157
     address: 157
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 158"
     unique_id: volcast_reg_158
     address: 158
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 159"
     unique_id: volcast_reg_159
     address: 159
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 160"
-    unique_id: volcast_reg_160
-    address: 160
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 161"
-    unique_id: volcast_reg_161
-    address: 161
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 162"
-    unique_id: volcast_reg_162
-    address: 162
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 163"
-    unique_id: volcast_reg_163
-    address: 163
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 164"
-    unique_id: volcast_reg_164
-    address: 164
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 165"
-    unique_id: volcast_reg_165
-    address: 165
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 166"
     unique_id: volcast_reg_166
     address: 166
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 167"
     unique_id: volcast_reg_167
     address: 167
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 168"
     unique_id: volcast_reg_168
     address: 168
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 169"
     unique_id: volcast_reg_169
     address: 169
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 170"
     unique_id: volcast_reg_170
     address: 170
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 171"
     unique_id: volcast_reg_171
     address: 171
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 172"
     unique_id: volcast_reg_172
     address: 172
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 173"
     unique_id: volcast_reg_173
     address: 173
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 174"
     unique_id: volcast_reg_174
     address: 174
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 175"
     unique_id: volcast_reg_175
     address: 175
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 176"
     unique_id: volcast_reg_176
     address: 176
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 177"
     unique_id: volcast_reg_177
     address: 177
     slave: 1
     input_type: holding
     data_type: uint16
-    scan_interval: 30
+    scan_interval: 300
   - name: "Volcast reg 534"
     unique_id: volcast_reg_534
     address: 534
@@ -360,13 +323,6 @@ sensors:
   - name: "Volcast reg 588"
     unique_id: volcast_reg_588
     address: 588
-    slave: 1
-    input_type: holding
-    data_type: uint16
-    scan_interval: 30
-  - name: "Volcast reg 589"
-    unique_id: volcast_reg_589
-    address: 589
     slave: 1
     input_type: holding
     data_type: uint16

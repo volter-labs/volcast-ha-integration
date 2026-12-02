@@ -103,13 +103,13 @@ def test_invalid_hub_or_device_address_is_a_form_error(monkeypatch, user, field)
 
 
 def test_incomplete_map_shows_problems_and_does_not_enable_control(monkeypatch):
-    f, hub = hub_flow(monkeypatch, drop=(146, 147, 148, 20))
+    f, hub = hub_flow(monkeypatch, drop=(146, 148, 149, 20))
     hub.hass.data["entity_registry"].entities["sensor.plain"] = SimpleNamespace(
         entity_id="sensor.plain", platform="modbus", unique_id="other")
     r = run(f.async_step_control_hub({"hub": HUB, "unit_id": UNIT}))
     assert r["type"] == "form" and r["errors"] == {"base": "hub_map_incomplete"}
     problems = r["description_placeholders"]["problems"]
-    assert "20" in problems and "146-148" in problems
+    assert "20, 146, 148-149" in problems                 # 147 (dziura) nie jest wymagany
     assert f.config_entry.options.get("control_mode") is None
 
 
@@ -190,13 +190,13 @@ def test_yaml_snippet_is_valid_and_covers_the_profile_read_plan():
     sensors = doc["sensors"]
     optional = {b[0] for _k, b in optional_plan(DEYE)}
     assert optional == {102, 108, 109, 128}
-    assert {s["address"] for s in sensors} == set(required_addresses(DEYE)) | optional and len(sensors) == 55
+    assert {s["address"] for s in sensors} == set(required_addresses(DEYE)) | optional and len(sensors) == 47
     for s in sensors:
         assert s["unique_id"] == f"volcast_reg_{s['address']}"
         assert s["data_type"] == "uint16" and s["input_type"] == "holding"
         assert not {"scale", "offset", "precision", "swap"} & set(s)
         assert s["slave"] and s["scan_interval"] > 0
-    assert len({s["name"] for s in sensors}) == 55
+    assert len({s["name"] for s in sensors}) == 47
 
 
 def test_compact_ranges():

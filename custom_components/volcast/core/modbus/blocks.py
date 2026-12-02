@@ -1,7 +1,9 @@
 """Plan bloków odczytu z map profilu — które słowa czytać i jak je złożyć w ramki.
 
-Słowa niepotrzebne nie są czytane poza krótkimi dziurami między potrzebnymi (`max_gap`),
-a blok nigdy nie przekracza limitu rejestrów na ramkę z profilu. Rejestry identyfikacyjne
+Słowa niepotrzebne nie są czytane poza krótkimi dziurami między potrzebnymi (`max_gap`, domyślnie 16),
+a blok nigdy nie przekracza limitu rejestrów na ramkę z profilu. Transport bez kosztu ramki (hub `modbus` HA —
+każde słowo to osobny czujnik) planuje z `max_gap=0`: czyta wyłącznie słowa kluczy, więc dziury (np. Deye 147
+i 160–165 w bloku programów) nie wymagają czujników. Rejestry identyfikacyjne
 (w tym numer seryjny) trafiają do planu wyłącznie na żądanie (`include_identify`).
 
 Rejestry input (`fc: 4`) to osobna przestrzeń adresów: bloki planuje się per funkcja odczytu i nigdy
@@ -17,11 +19,12 @@ Odczyty opcjonalne (`optional_keys`): klucze wskazane wyłącznie przez `$.limit
 dane tylko dla chmury), których słowa NIE leżą w blokach planu głównego. Nie wchodzą do `read_plan` (więc nie
 blokują sterowania, sondy ani mapy huba); `optional_plan` daje je osobno, blok per klucz (bez scalania przez
 dziury — na hubie wystarczy czujnik samego rejestru). Odczyt limitu leżący w bloku planu głównego (np. GoodWe
-37004/37005 w bloku baterii) zostaje w planie głównym jak dotąd.
+37004/37005 w bloku baterii) zostaje w planie głównym jak dotąd. O tym, co jest opcjonalne, rozstrzyga zawsze
+plan z domyślnym `max_gap` — plan bez dziur (`read_plan(max_gap=0)`) pomija te same klucze.
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+from typing import Any, Collection, Iterable, Mapping
 
 from ..profile_schema import LIMIT_REGISTERS
 from ..registers import FC_HOLDING, FC_INPUT
@@ -158,6 +161,16 @@ def write_addresses(profile) -> frozenset[int]:
     return frozenset(out)
 
 
+def write_only(block: Block, words: Collection[int]) -> bool:
+    """Blok holding z adresu połączenia złożony WYŁĄCZNIE ze słów zapisu sterowania (`words` =
+    `write_addresses`, np. program TOU i włącznik). Taki blok nie liczy wieku obrazu huba (`image_at_mono`):
+    nastawy zmienia tylko zapis, a ich czujniki mogą być odpytywane rzadko. Blok input albo z własnym adresem
+    urządzenia — nigdy (ostrożnie: liczy wiek)."""
+    if block_fc(block) != FC_HOLDING or block_unit(block) is not None:
+        return False
+    return all(a in words for a in range(block[0], block[0] + block[1]))
+
+
 def _key_runs(profile, fc: int = FC_HOLDING, unit: int | None = None, **kw) -> list[tuple[int, int]]:
     return [(start, n) for _, start, n, f, u in _named_runs(profile, **kw) if f == fc and u == unit]
 
@@ -188,18 +201,19 @@ def optional_plan(profile, *, exclude: Iterable[str] = ()) -> list[tuple[str, Bl
 
 
 def read_plan(profile, *, include_write_keys: bool = True, include_tou: bool = True,
-              include_identify: bool = False, exclude: Iterable[str] = ()) -> list[Block]:
+              include_identify: bool = False, exclude: Iterable[str] = (), max_gap: int = 16) -> list[Block]:
     """Bloki odczytu: najpierw holding, potem input. `exclude` — klucze pomijane (np. rejestry
     bez odczytu: odpowiedź niepoprawnej długości przy każdym odpytaniu to strata czasu łącza
     i fałszywe obce ramki); `tou` pomija wszystkie pola programów i włącznik. Słowo potrzebne
-    innemu kluczowi zostaje. Odczyty opcjonalne (`optional_keys`) nigdy nie wchodzą do planu."""
+    innemu kluczowi zostaje. Odczyty opcjonalne (`optional_keys`) nigdy nie wchodzą do planu.
+    `max_gap` — najdłuższa doczytywana dziura (0 = bez scalania przez dziury, hub HA)."""
     skip = set(exclude) | optional_keys(profile)
     runs = _named_runs(profile, include_write_keys=include_write_keys, include_tou=include_tou,
                        include_identify=include_identify)
-    return _plan_from_runs(profile, runs, skip)
+    return _plan_from_runs(profile, runs, skip, max_gap)
 
 
-def _plan_from_runs(profile, runs, skip) -> list[Block]:
+def _plan_from_runs(profile, runs, skip, max_gap: int = 16) -> list[Block]:
     # adres połączenia najpierw (holding, input — kolejność sprzed adresów per rejestr), potem adresy własne
     units = sorted({u for *_, u in runs if u is not None})
     out: list[Block] = []
@@ -207,7 +221,8 @@ def _plan_from_runs(profile, runs, skip) -> list[Block]:
         for fc in (FC_HOLDING, FC_INPUT):
             keep = {a for k, start, n, f, u in runs if f == fc and u == unit and k not in skip
                     for a in range(start, start + n)}
-            out.extend(make_block(a, n, fc, unit) for a, n in plan_blocks(keep, profile.modbus.max_read_registers))
+            out.extend(make_block(a, n, fc, unit)
+                       for a, n in plan_blocks(keep, profile.modbus.max_read_registers, max_gap))
     return out
 
 

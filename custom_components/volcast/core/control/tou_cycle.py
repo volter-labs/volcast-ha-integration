@@ -275,7 +275,8 @@ def commit_tou(decision: TouDecision, report: TouReport, memory: ControlMemory, 
     if fields:
         memory.tou_rewrite_at = now_mono
     ambiguous = set(report.ambiguous)
-    for key in set(report.failed) - ambiguous:
+    # ERROR bez ramki (`not_sent`) to ani odmowa, ani wynik niepewny — rejestr nietknięty
+    for key in set(report.failed) - ambiguous - set(report.not_sent):
         if key in decision.flat and key in decision.device:
             note_denied(memory, key, decision.flat[key], decision.device[key], now_mono,
                         max_hold_s=TOU_DENIED_MAX_S)

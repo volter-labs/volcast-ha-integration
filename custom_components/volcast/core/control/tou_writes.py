@@ -25,7 +25,8 @@ from typing import Any, Awaitable, Callable, Collection, Generator, Mapping, Seq
 from ..engines.time_window import baseline_programs, program_diff
 from ..params import Params, TouProgram
 from ..registers import RegisterWrite, encode_tou_enable, encode_writes
-from ..write_sequence import ERROR, OK, OK_ADJUSTED, OnException, WriteReport, _account, _swallow
+from ..write_sequence import (ERROR, OK, OK_ADJUSTED, OnException, WriteReport, _account, _swallow,
+                              is_not_sent)
 from .cycle import same_value
 
 ENABLE = "tou_enable"
@@ -37,10 +38,11 @@ TOU_WORD = "tou_word"
 class TouReport(WriteReport):
     held: list[str] = field(default_factory=list)
     restore_needed: bool = False
-    # klucze z wynikiem ERROR (zapis mógł dojść) — dla pamięci niepewności
+    # klucze z wynikiem ERROR po wysłanej ramce (zapis mógł dojść) — dla pamięci niepewności; ERROR bez
+    # ramki (`NOT_SENT`) jest tylko w `failed` i `not_sent`
     ambiguous: list[str] = field(default_factory=list)
     enable_written: bool = False
-    # każda wysłana ramka po kolei (włącznik dwa razy, gdy OFF i ON) — do liczenia budżetu
+    # każda wysłana ramka po kolei (włącznik dwa razy, gdy OFF i ON) — do liczenia budżetu; bez `NOT_SENT`
     frames: list[str] = field(default_factory=list)
 
 
@@ -82,9 +84,11 @@ def _plan(writes: Sequence[RegisterWrite], pre_held: Collection[str]) -> _Plan:
 
 
 def _note(rep: TouReport, key: str, outcome: str) -> None:
-    rep.frames.append(key)
+    unsent = is_not_sent(outcome)              # nic nie wysłano: ani ramka, ani wynik niepewny
+    if not unsent:
+        rep.frames.append(key)
     _account(rep, key, outcome, False)
-    if outcome == ERROR and key not in rep.ambiguous:
+    if outcome == ERROR and not unsent and key not in rep.ambiguous:
         rep.ambiguous.append(key)
 
 

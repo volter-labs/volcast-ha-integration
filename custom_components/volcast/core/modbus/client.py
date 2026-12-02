@@ -24,9 +24,12 @@
   łącza — krótką, nie na cały cykl, żeby pisarz nie czekał sekund.
 * `at_mono` odczytu to chwila STARTU cyklu (bloki nie są atomowe — zapis mógł wejść między nie).
   Transport, który zna wiek swojego obrazu rejestrów (`image_at_mono`, np. `ha_modbus` — obraz z czujników
-  HA odświeżanych osobno), daje zamiast tego NAJSTARSZY stempel wszystkich przeczytanych bloków
+  HA odświeżanych osobno), daje zamiast tego NAJSTARSZY stempel przeczytanych bloków telemetrii
   (`last_read_at_mono` po każdym bloku, zegar monotoniczny): obraz w połowie odświeżony po naszym zapisie
-  nie jest „odczytem po zapisie”. Blok bez znanego wieku = blok bez odczytu.
+  nie jest „odczytem po zapisie”. Blok bez znanego wieku = blok bez odczytu. Bloki złożone wyłącznie ze słów
+  zapisu sterowania (`blocks.write_only` — program TOU, włącznik; czujniki odpytywane rzadko) wieku odczytu
+  nie liczą: świeżość przed zapisem zapewnia osobny, wymuszony odczyt tych słów. Cykl bez żadnego bloku
+  telemetrii (teoretyczny) bierze wiek z bloków zapisu — bez stempla telemetrii odczyt nie bywa „świeży”.
 * Odczyty opcjonalne (`blocks.optional_plan`, rejestry tylko dla limitów chmury) idą PO wszystkich blokach
   planu głównego, osobno od jego limitu czasu: jedna próba na blok, przekroczenie czasu albo zerwanie kończy
   fazę opcjonalną (bez wpływu na odczyt cyklu), nie częściej niż co `OPTIONAL_POLL_S`. Słowa trzymamy do
@@ -40,15 +43,17 @@
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable
 
-from ..registers import RegisterImage, decode
+from ..registers import FC_HOLDING, RegisterImage, decode
 from ..transports.base import LinkDown, ModbusException, RegisterTransport, RequestTimeout, TransportError
-from .blocks import block_key, block_unit, make_block, optional_plan, read_kwargs, read_plan, split_block
+from .blocks import (block_fc, block_key, block_unit, make_block, optional_plan, read_kwargs, read_plan, split_block,
+                     write_addresses, write_only)
 from .identity import device_fingerprint
 from .reading import DirectReading, build_reading
 from .views import needs_disambiguation, poll_order, prev_read_count, separators_for
@@ -59,6 +64,16 @@ OPTIONAL_POLL_S = 300.0
 OPTIONAL_MAX_AGE_S = 3600.0
 OPTIONAL_MAX_FAILURES = 3
 _DEFAULT_TIMEOUT_S = 2.0
+# Transport ze stanem czujników zamiast ramki (hub HA, `read_fresh`): tożsamość ze stanów odświeżonych na
+# to wywołanie. Czujniki tożsamości bywają odpytywane co 3600 s, a sprawdzenie jest rzadkie (start, co godzinę
+# przed sesją zapisów, po zdarzeniu łącza, przy niezgodności co 10 min) — wiek 0 = zawsze odczyt z falownika
+# (jedno `update_entity` na blok), nigdy potwierdzenie słowem sprzed zmiany urządzenia pod adresem.
+IDENTITY_FRESH_MAX_AGE_S = 0.0
+# Najdłuższe czekanie na to odświeżenie (bloki równolegle, wspólny limit). Przy zatrzymaniu sprawdzenie (gdy
+# wypada — co godzinę albo po zdarzeniu łącza) idzie przed odczytem pisarza (5 s) i zapisem trybu neutralnego, w
+# budżecie 10 s: 3 + 5 zostawia ≥ 2 s na zamek pisarza i ramkę. Deye: 8 czujników, wolna bramka RS485 ok. 1,2 s
+# (2,5× zapasu). Brak świeżego stanu w czasie = tożsamość nieczytelna (None) — ponowienie w następnym sprawdzeniu.
+IDENTITY_FRESH_TIMEOUT_S = 3.0
 
 
 def _utcnow() -> datetime:
@@ -101,6 +116,9 @@ class RegisterClient:
         # wiek obrazu podaje transport (`image_at_mono`); w cyklu `read_state` — wiek każdego bloku
         self._aged = callable(getattr(transport, "image_at_mono", None))
         self._cycle_ages: list[float] | None = None
+        # bloki samych słów zapisu (program TOU, włącznik): wiek osobno — liczy się tylko w cyklu bez telemetrii
+        self._write_words = write_addresses(profile) if self._aged else frozenset()
+        self._write_ages: list[float] = []
         # słowa z ostatnich odczytów całych bloków: adres (adres połączenia) albo (urządzenie, adres)
         self._known: dict[int | tuple[int, int], int] = {}
         # odczyty opcjonalne: klucz → (blok, słowa, chwila odczytu); nieudane z rzędu; wyłączone na sesję
@@ -173,7 +191,7 @@ class RegisterClient:
             at = getattr(self.transport, "last_read_at_mono", None)
             if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
                 raise TransportError("register image age unknown")
-            self._cycle_ages.append(float(at))
+            (self._write_ages if write_only(block, self._write_words) else self._cycle_ages).append(float(at))
         return out
 
     @staticmethod
@@ -189,14 +207,18 @@ class RegisterClient:
         lost = [0.0]
         frames: list[dict] = []
         blocks: dict[int | tuple[int, int], list[int]] = {}
-        plan = read_plan(self.profile, exclude=self.unreadable)
+        # hub HA (`gapless_reads`): bez dziur — słowo dziury to czujnik, którego konfiguracja nie musi mieć
+        plan = read_plan(self.profile, exclude=self.unreadable,
+                         max_gap=0 if getattr(self.transport, "gapless_reads", False) else 16)
         if self._disambiguate:
             plan = poll_order(self.profile, plan)
         self._cycle_ages = [] if self._aged else None
+        self._write_ages = []
         try:
             return await self._read_state(plan, started, started_utc, lost, frames, blocks)
         finally:
             self._cycle_ages = None
+            self._write_ages = []
 
     async def _read_state(self, plan, started, started_utc, lost, frames, blocks) -> DirectReading:
         last_err: TransportError | None = None
@@ -231,8 +253,9 @@ class RegisterClient:
         self._merge_optional(blocks)
         self.last_frames = frames
         at_mono, at_utc = started, started_utc
-        if self._cycle_ages:
-            at_mono = min(self._cycle_ages)
+        ages = self._cycle_ages or self._write_ages      # bez bloku telemetrii — wiek z bloków zapisu
+        if ages:
+            at_mono = min(ages)
             at_utc = started_utc + timedelta(seconds=at_mono - started)
         return build_reading(self.profile, RegisterImage.from_blocks(blocks), at_mono=at_mono, at_utc=at_utc)
 
@@ -425,15 +448,39 @@ class RegisterClient:
         """Odcisk urządzenia z rejestrów identyfikacyjnych; None = nieczytelne albo nierozpoznane."""
         if not self._salt:
             raise ValueError("identity needs the installation salt")
+        read_fresh = getattr(self.transport, "read_fresh", None)
         blocks: dict[int | tuple[int, int], list[int]] = {}
-        for block in self.profile.modbus.identify_reads:
-            try:
-                blocks[block_key(block)] = await self.read_block(*block)
-            except TransportError:
+        if callable(read_fresh):
+            fresh = await self._identity_fresh(read_fresh)
+            if fresh is None:
                 return None
+            blocks = fresh
+        else:
+            for block in self.profile.modbus.identify_reads:
+                try:
+                    blocks[block_key(block)] = await self.read_block(*block)
+                except TransportError:
+                    return None
         image = RegisterImage.from_blocks(blocks)
         self._note_device_type(image)
         return device_fingerprint(self._salt, self.profile, image)
+
+    async def _identity_fresh(self, read_fresh) -> dict | None:
+        """Hub HA: każdy blok tożsamości przez `read_fresh` (równolegle, wspólny limit
+        `IDENTITY_FRESH_TIMEOUT_S`). None = któryś blok bez świeżego stanu w czasie, bez czujnika albo
+        spoza rejestrów holding (hub ich nie czyta) — jak nieudany odczyt, bez słów ze starego stanu."""
+        reads = self.profile.modbus.identify_reads
+        if any(block_fc(b) != FC_HOLDING for b in reads):
+            return None
+        results = await asyncio.gather(
+            *(read_fresh(b[0], b[1], max_age_s=IDENTITY_FRESH_MAX_AGE_S, timeout_s=IDENTITY_FRESH_TIMEOUT_S,
+                         unit=block_unit(b)) for b in reads), return_exceptions=True)
+        for r in results:
+            if isinstance(r, BaseException) and not isinstance(r, TransportError):
+                raise r                                # anulowanie i błędy programu — jak przy zwykłym odczycie
+        if any(isinstance(r, BaseException) for r in results):
+            return None
+        return {block_key(b): list(r) for b, r in zip(reads, results)}
 
 
 def _known_keys(block) -> list:

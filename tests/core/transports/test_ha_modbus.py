@@ -13,7 +13,8 @@ from custom_components.volcast.core.transports.base import LinkDown, RegisterTra
 from custom_components.volcast.core.transports.ha_modbus import (
     BACKGROUND_TASK_NAME, CHECK_FAILED, HA_MODBUS_KIND, NOT_LOADED, NOT_MODBUS_PLATFORM, NOT_REGISTERED,
     NOT_SENSOR_DOMAIN, REGISTRY_UNAVAILABLE, SLAVE_SENSOR, HaModbusConfig, HaModbusTransport, MissingRegister,
-    RegisterValueError, UnsupportedSensor, WriteUnconfirmed, bus_sensor_problem, validate_ha_modbus_config)
+    RegisterNotLive, RegisterValueError, UnsupportedSensor, WriteUnconfirmed, bus_sensor_problem,
+    validate_ha_modbus_config)
 from custom_components.volcast.core.transports.modbus_frames import FC_WRITE_MULTIPLE, FC_WRITE_SINGLE
 
 from .helpers import FakeClock
@@ -502,6 +503,288 @@ async def test_untouched_registers_do_not_wait(inv, clock):
     with pytest.raises(WriteUnconfirmed):
         await t.write(146, [0xFF], function=FC_WRITE_MULTIPLE)
     assert await t.read(148, 3) == [100, 200, 300] and clock.sleeps == []
+
+
+# ── świeży odczyt (`read_fresh`) ────────────────────────────────────────────
+
+
+def _updates(inv: Inverter) -> list[dict]:
+    return [c[2] for c in inv.hass.services.calls if c[:2] == ("homeassistant", "update_entity")]
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_old_sensor_requests_one_refresh_and_reads_the_new_word(inv, clock):
+    t = _transport(inv, clock)
+    clock.advance(280.0)                            # czujnik z długim `scan_interval` — stan sprzed 280 s
+    inv.bank[146] = 0xAB                            # słowo zmienione w falowniku po ostatnim odpytaniu
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]
+    assert _updates(inv) == [{"entity_id": [inv.entities[146]]}]
+    assert t._pending == {}                         # bez stanu współdzielonego
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_recent_sensor_reads_without_a_refresh(inv, clock):
+    t = _transport(inv, clock)
+    clock.advance(3.0)
+    inv.bank[146] = 0xAB                            # zmiana niewidoczna — 3 s mieści się w `max_age_s`
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xFE]
+    assert _updates(inv) == [] and clock.sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_refreshes_only_the_old_words_and_checks_all_at_return(inv, clock):
+    t = _transport(inv, clock)
+    clock.advance(280.0)
+    inv.refresh(148)                                # 148 świeży, 149 sprzed 280 s
+    inv.bank[149] = 7
+    assert await t.read_fresh(148, 2, max_age_s=10, timeout_s=5) == [100, 7]
+    assert _updates(inv) == [{"entity_id": [inv.entities[149]]}]
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_without_a_refresh_is_a_request_timeout_within_its_own_timeout(inv, clock):
+    t = _transport(inv, clock, readback_timeout_s=65.0, readback_poll_s=0.5)
+    inv.refresh_on_request = False
+    clock.advance(280.0)
+    start = clock.now
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    assert len(_updates(inv)) == 1
+    assert t.stats.timeouts == 1 and clock.now - start <= 5.0 + 0.5    # termin wywołania, nie odczytu zwrotnego
+    # bez śladu w stanie współdzielonym: zwykły odczyt od razu, bez żądania i czekania
+    sleeps = len(clock.sleeps)
+    assert await t.read(146, 1) == [0xFE]
+    assert len(_updates(inv)) == 1 and len(clock.sleeps) == sleeps and t._pending == {}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_plain_read_cannot_satisfy_or_cancel_a_fresh_read(inv, clock):
+    t = _transport(inv, clock, readback_poll_s=0.5)
+    inv.refresh_on_request = False
+    clock.advance(280.0)
+    inv.bank[146] = 0xAB
+    task = asyncio.ensure_future(t.read_fresh(146, 1, max_age_s=10, timeout_s=5))
+    await asyncio.sleep(0)
+    assert await t.read(146, 1) == [0xFE]          # odpytanie cyklu w trakcie: stare słowo, bez czekania
+    with pytest.raises(RequestTimeout):
+        await task                                  # świeży odczyt nadal wymaga świeżego stanu
+    inv.refresh_on_request = True
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]   # nowe wywołanie — nowa prośba
+    assert len(_updates(inv)) == 2
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_honours_a_pending_write(inv, clock):
+    t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=1.0)
+    inv.refresh_on_request = False
+    clock.advance(20.0)
+    with pytest.raises(WriteUnconfirmed):
+        await t.write(146, [0xFF], function=FC_WRITE_MULTIPLE)
+    entry = t._pending[146]
+    clock.advance(1.0)
+    # stan czujnika (sprzed zapisu) mieści się w 60 s — ale to słowo sprzed zapisu w toku
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=60, timeout_s=5)
+    assert t._pending[146] == entry                # wpis zapisu bez zmian
+    inv.refresh(146)
+    assert await t.read_fresh(146, 1, max_age_s=60, timeout_s=5) == [0xFF]
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_of_an_unmapped_or_foreign_register_is_missing(inv, clock):
+    t = _transport(inv, clock)
+    with pytest.raises(MissingRegister):
+        await t.read_fresh(999, 1, max_age_s=10, timeout_s=5)
+    with pytest.raises(MissingRegister):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5, unit=UNIT + 1)
+    assert _updates(inv) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["max_age_s", "timeout_s"])
+@pytest.mark.parametrize("bad", [-1, -0.5, float("nan"), float("inf"), True, "10", None])
+async def test_read_fresh_rejects_bad_limits(inv, clock, field, bad):
+    t = _transport(inv, clock)
+    kw = {"max_age_s": 10, "timeout_s": 5, field: bad}
+    with pytest.raises(ValueError):
+        await t.read_fresh(146, 1, **kw)
+    assert _updates(inv) == []
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_rejects_an_out_of_range_age(inv, clock):
+    t = _transport(inv, clock)
+    with pytest.raises(ValueError):
+        await t.read_fresh(146, 1, max_age_s=1e12, timeout_s=5)
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_closed_transport_is_link_down(inv, clock):
+    t = _transport(inv, clock)
+    await t.close()
+    with pytest.raises(LinkDown):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+
+
+def _cold(inv: Inverter, clock: FakeClock) -> HaModbusTransport:
+    """Transport tuż po starcie HA: stany czujników to dopiero baza (odtworzenie), bez `poll_all`."""
+    cfg = HaModbusConfig(hub=HUB, device_address=UNIT, registers=inv.entities)
+    return HaModbusTransport(inv.hass, cfg, clock=clock, sleep=clock.sleep, utcnow=inv.utcnow)
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_cold_sensor_requests_a_refresh_and_reads_the_live_word(inv, clock):
+    t = _cold(inv, clock)                           # stan odtworzony ze ŚWIEŻYM stemplem (mieści się w max_age)
+    inv.bank[146] = 0xAB                            # falownik zmieniony podczas restartu HA
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]
+    assert _updates(inv) == [{"entity_id": [inv.entities[146]]}]
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_cold_sensor_without_a_refresh_never_returns_the_restored_word(inv, clock):
+    t = _cold(inv, clock)
+    inv.refresh_on_request = False
+    start = clock.now
+    with pytest.raises(RegisterNotLive):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    assert len(_updates(inv)) == 1 and clock.now - start <= 5.0 + 0.5
+    assert t.stats.timeouts == 0                    # czujnik nieżywy — nie przekroczenie czasu łącza
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_replaced_entity_needs_a_state_after_the_restore(inv, clock):
+    t = _transport(inv, clock)
+    eid = inv.entities[146]
+    inv.hass.data["sensor"].entities[eid] = ModbusRegisterSensor()      # `modbus.reload`: nowy obiekt encji
+    clock.advance(0.01)
+    inv.hass.states.set(eid, str(0xFE), inv.utcnow())                   # odtworzony stan z nowym stemplem
+    inv.bank[146] = 0x11
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0x11]
+    assert _updates(inv) == [{"entity_id": [eid]}]
+
+
+def _no_value(inv: Inverter, clock: FakeClock, addr: int, value: str) -> None:
+    """Odpytanie zakończone błędem magistrali: czujnik `modbus` przechodzi w `unavailable` (albo `unknown`)."""
+    clock.advance(0.01)
+    inv.hass.states.set(inv.entities[addr], value, inv.utcnow())
+
+
+@pytest.mark.parametrize("value", ["unavailable", "unknown"])
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_sensor_without_a_value_requests_a_refresh_and_reads_the_word(inv, clock, value):
+    t = _transport(inv, clock)
+    clock.advance(5.0)
+    _no_value(inv, clock, 146, value)               # chwilowy błąd w ostatnim odpytaniu
+    inv.bank[146] = 0xAB
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]
+    assert _updates(inv) == [{"entity_id": [inv.entities[146]]}]
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_on_a_persistently_unavailable_sensor_bounds_refresh_requests(inv, clock):
+    from custom_components.volcast.core.transports import ha_modbus as mod
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False                  # falownik nie odpowiada — czujnik zostaje `unavailable`
+    _no_value(inv, clock, 146, "unavailable")
+    start = clock.now
+    with pytest.raises(MissingRegister) as err:
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    assert not isinstance(err.value, RegisterNotLive)
+    assert len(_updates(inv)) == 1 and clock.now - start <= 5.0 + 0.5
+    assert t.stats.timeouts == 0 and t.stats.consecutive_timeouts == 0      # brak wartości to nie łącze
+    for _ in range(12):                             # kolejne świeże odczyty co 10 s przez 2 min
+        clock.advance(10.0)
+        with pytest.raises(MissingRegister):
+            await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    # najwyżej jedna prośba na czujnik na FRESH_NO_VALUE_REFRESH_S
+    span = clock.now - start
+    assert len(_updates(inv)) <= 1 + int(span // mod.FRESH_NO_VALUE_REFRESH_S)
+    assert len(_updates(inv)) >= 2                  # ale nie nigdy — czujnik może wrócić
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_fails_fast_while_a_sensor_without_a_value_is_throttled(inv, clock):
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False
+    _no_value(inv, clock, 146, "unavailable")
+    with pytest.raises(MissingRegister):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    clock.advance(10.0)
+    start, sleeps = clock.now, len(clock.sleeps)
+    with pytest.raises(MissingRegister):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    assert clock.now == start and len(clock.sleeps) == sleeps                 # bez prośby i bez czekania
+    assert len(_updates(inv)) == 1
+
+
+def test_no_value_refresh_interval():
+    from custom_components.volcast.core.transports import ha_modbus as mod
+    assert mod.FRESH_NO_VALUE_REFRESH_S == 50.0
+
+
+# ── zwykły odczyt: prośba o odpytanie czujnika nieżywego albo bez wartości (bez czekania) ──────────
+
+
+@pytest.mark.asyncio
+async def test_plain_read_of_a_cold_sensor_requests_a_refresh_and_still_fails(inv, clock):
+    # po restarcie HA / przeładowaniu: czujnik programu z `scan_interval` 300 s nie czeka na swoje odpytanie
+    t = _cold(inv, clock)
+    inv.bank[148] = 0xAB
+    start = clock.now
+    with pytest.raises(RegisterNotLive):
+        await t.read(148, 2)                        # słowo odtworzone nigdy nie wychodzi
+    assert _updates(inv) == [{"entity_id": [inv.entities[148], inv.entities[149]]}]
+    assert clock.sleeps == [] and t.stats.timeouts == 0                     # bez czekania, bez przekroczeń czasu
+    assert clock.now - start < 1.0
+    assert await t.read(148, 2) == [0xAB, 200]                              # następny cykl: słowo z magistrali
+    assert len(_updates(inv)) == 1
+
+
+@pytest.mark.parametrize("value", ["unavailable", "unknown"])
+@pytest.mark.asyncio
+async def test_plain_read_of_a_sensor_without_a_value_requests_a_refresh_and_still_fails(inv, clock, value):
+    t = _transport(inv, clock)
+    _no_value(inv, clock, 149, value)               # chwilowy błąd we własnym odpytaniu czujnika
+    inv.bank[149] = 201
+    with pytest.raises(MissingRegister) as err:
+        await t.read(148, 3)
+    assert type(err.value) is MissingRegister and err.value.addrs == (149,)  # klasa błędu bez zmian
+    assert _updates(inv) == [{"entity_id": [inv.entities[149]]}]            # tylko czujnik bez wartości
+    assert await t.read(148, 3) == [100, 201, 300]
+
+
+@pytest.mark.asyncio
+async def test_plain_reads_of_a_dead_sensor_stay_within_the_refresh_throttle(inv, clock):
+    from custom_components.volcast.core.transports import ha_modbus as mod
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False
+    _no_value(inv, clock, 146, "unavailable")
+    start = clock.now
+    for _ in range(13):                             # odpytanie co 10 s przez 2 min
+        with pytest.raises(MissingRegister):
+            await t.read(146, 1)
+        clock.advance(10.0)
+    asked = len(_updates(inv))
+    assert 2 <= asked <= 1 + int((clock.now - start) // mod.FRESH_NO_VALUE_REFRESH_S)
+    assert t.stats.timeouts == 0 and t.stats.consecutive_timeouts == 0
+
+
+@pytest.mark.asyncio
+async def test_plain_read_and_fresh_read_never_double_request_a_sensor_without_a_value(inv, clock):
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False
+    _no_value(inv, clock, 146, "unavailable")
+    with pytest.raises(MissingRegister):
+        await t.read(146, 1)                        # odpytanie cyklu prosi
+    clock.advance(1.0)
+    start = clock.now
+    with pytest.raises(MissingRegister):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)               # świeży odczyt w tym cyklu — nie
+    assert len(_updates(inv)) == 1 and clock.now == start
+
+
+def test_ha_modbus_reads_without_gap_merging():
+    assert HaModbusTransport.gapless_reads is True
 
 
 # ── cykl życia, konfiguracja, zgodność z protokołem ────────────────────────

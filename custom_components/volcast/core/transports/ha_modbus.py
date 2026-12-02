@@ -41,7 +41,22 @@ wywołania pod jednym zamkiem, a czujnik zapisuje stan zaraz po swoim odczycie, 
 zapisu nie dostanie stempla późniejszego niż T. Odczyt nieświeżego rejestru prosi raz o odświeżenie
 (`homeassistant.update_entity`, bez czekania) i czeka do terminu `readback_timeout_s` liczonego od
 zapisu; po terminie `RequestTimeout` (odczyt zwrotny nieznany, nie sukces). Rejestry niezapisane
-czytamy od razu, bez względu na wiek.
+czytamy od razu, bez względu na wiek — chyba że wołający zażąda świeżego słowa (`read_fresh`). Rejestr nieżywy
+albo bez wartości to dalej błąd zwykłego odczytu, ale odczyt prosi wtedy (bez czekania, najwyżej raz na
+`FRESH_NO_VALUE_REFRESH_S` na czujnik, wspólnie ze świeżym odczytem) o odpytanie DOKŁADNIE tych czujników —
+następny cykl czyta słowo z magistrali, nie czeka na `scan_interval`.
+
+Świeży odczyt: `read_fresh(adres, liczba, max_age_s=…, timeout_s=…)` (np. przed odczytem-modyfikacją-zapisem,
+gdy czujnik ma długi `scan_interval`) zwraca słowa wyłącznie wtedy, gdy KAŻDY czujnik zakresu ma stan
+stemplowany po `teraz_utc − max_age_s` (próg liczony przy wywołaniu) i — dla rejestru z zapisem w toku —
+po zapisie. Starszy czujnik dostaje jedno `update_entity`; brak świeżego stanu do terminu `timeout_s` (od
+wywołania) → `RequestTimeout`. Czujnik jeszcze nieżywy (stan odtworzony po restarcie HA albo przeładowaniu
+`modbus`, patrz `_live`) też dostaje prośbę i czeka na stan zapisany po bazie; nadal nieżywy w terminie →
+`RegisterNotLive` (bez licznika przekroczeń czasu łącza). Czujnik bez wartości (`unavailable` po błędzie
+odpytania, `unknown`) tak samo, z prośbą najwyżej raz na `FRESH_NO_VALUE_REFRESH_S` na czujnik (wcześniej —
+`MissingRegister` od razu); nadal bez wartości w terminie → `MissingRegister`. Wymaganie i termin żyją tylko
+w tym wywołaniu: równoległy odczyt (odpytanie cyklu) ani przekroczenie czasu nie zmieniają stanu współdzielonego,
+więc nie mogą przepuścić starego słowa do świeżego odczytu ani zatrzymać zwykłego odczytu na cudzym terminie.
 
 WARUNEK mapy: wyłącznie czujniki bazowe platformy `modbus` (`sensor.*`), jeden na rejestr, które same
 czytają swój rejestr przez hub. Czujniki `slave_count`/`virtual_count` (`SlaveSensor`, encja koordynatora)
@@ -55,7 +70,7 @@ Sprawdzenie — `sensor_check(entity_id) -> przyczyna | None` wstrzyknięte prze
 `SlaveSensor`); bez importu HA. Kontrakt pilnuje `tests_ha/test_ha_modbus_transport_real_ha.py`.
 
 Podpięcie pod połączenie trybu bezpośredniego (ten sam `kind == "direct"`, inny transport):
-* tożsamość — rejestry identyfikacji (Deye: 0, 3–7, 20–21) czytane zwykłym `read`, gdy są w mapie;
+* tożsamość — rejestry identyfikacji (Deye: 0, 3–7, 20–21) czytane `read_fresh` (klient rejestrów), gdy są w mapie;
 * wiek obrazu — `image_at_mono(adresy)` / `last_read_at_mono`: NAJSTARSZY stempel czujników na zegarze
   monotonicznym transportu (`clock`, ten sam co wykonawcy), nie chwila startu odpytywania;
 * drugi sterownik — `conflict` (obce wywołanie `modbus.write_register`/`write_coil` na naszym hubie
@@ -74,7 +89,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Sequence
 
 from .base import LinkDown, OnSend, RequestTimeout, Sleep, TransportError, TransportStats
@@ -106,6 +121,12 @@ BACKGROUND_TASK_NAME = "volcast modbus hub write"
 _FOREIGN_SERVICES = frozenset({"write_register", "write_coil"})
 
 _NO_VALUE = ("unavailable", "unknown", "")
+# Świeży odczyt: czujnik bez wartości (`unavailable` po błędzie odpytania, `unknown`) dostaje prośbę o odczyt
+# najwyżej raz na tyle sekund (na czujnik, między wywołaniami). Martwy falownik to `pymodbus` timeout pod zamkiem
+# huba na KAŻDĄ prośbę — bez progu odczyty przed zapisem, blok programów i tożsamość prosiłyby kilka razy na cykl.
+# 50 s < 60 s (cykl wykonawcy, ponowienie tożsamości na hubie): każdy cykl i każde ponowienie może poprosić raz
+# (zapas 10 s na rozrzut), drugie wywołanie w tym samym cyklu — od razu `MissingRegister`, bez czekania.
+FRESH_NO_VALUE_REFRESH_S = 50.0
 # Odrzucenie wywołania przed wykonaniem (nic nie poszło na magistralę) — po nazwie klasy w MRO, bo
 # rdzeń nie importuje HA (`test_core_no_ha_imports`): `ServiceValidationError` (w HA także
 # `ServiceNotFound`, nieznany hub, modbus niezaładowany) i `vol.Invalid` (schemat usługi). Sufiks —
@@ -231,6 +252,12 @@ def _utcnow() -> datetime:
 
 
 _BAD = object()
+
+
+def _no_value(state) -> bool:
+    """Stan czujnika bez wartości (`unavailable`, `unknown`) — czujnik jest, odpytanie może ją przywrócić."""
+    raw = getattr(state, "state", None) if state is not None else None
+    return isinstance(raw, str) and raw.strip() in _NO_VALUE
 
 
 def _word(state) -> int | None | object:
@@ -444,6 +471,9 @@ class HaModbusTransport:
     """`RegisterTransport` przez hub `modbus` Home Assistanta (zapis usługą, odczyt z czujników)."""
 
     kind = HA_MODBUS_KIND
+    # odczyt to stan czujników, nie ramka — plan odczytu bez scalania bloków przez dziury (dziura = rejestr
+    # bez czujnika w mapie, czyli `MissingRegister`)
+    gapless_reads = True
 
     def __init__(self, hass: Any, cfg: HaModbusConfig, *, clock: Callable[[], float] = time.monotonic,
                  sleep: Sleep = asyncio.sleep, utcnow: Callable[[], datetime] = _utcnow,
@@ -461,6 +491,9 @@ class HaModbusTransport:
             else (lambda eid: bus_sensor_problem(hass, eid))
         # zapisy w toku: adres → (czas zapisu UTC, termin odczytu zwrotnego na zegarze monotonicznym)
         self._pending: dict[int, tuple[datetime, float]] = {}
+        # encja → chwila ostatniej prośby o odpytanie (zegar monotoniczny, UTC) — próg `FRESH_NO_VALUE_REFRESH_S`
+        # wspólny dla zwykłego i świeżego odczytu
+        self._asked: dict[str, tuple[float, datetime]] = {}
         # „żywość” po starcie: encja → (obiekt encji, stempel PIERWSZEGO stanu z wartością, jaki widzieliśmy);
         # rejestr czytelny dopiero przy stemplu późniejszym (patrz `_live`). `live_only=False` — tylko podgląd
         # kreatora (bez zapisu i migawki).
@@ -489,15 +522,17 @@ class HaModbusTransport:
                    fc: int = FC_READ, unit: int | None = None) -> list[int]:
         """Słowa `addr … addr+count-1` z czujników. `tries` bez znaczenia (odczyt stanu jest lokalny)."""
         self._check_open()
-        if not _int(addr) or not _int(count) or count < 1 or addr < 0 or addr + count > _U16_MAX + 1:
-            raise ValueError("register range out of bounds")
-        addrs = range(addr, addr + count)
-        if fc != FC_READ or (unit is not None and unit != self.cfg.device_address):
-            raise MissingRegister(addrs)       # mapa: tylko rejestry holding urządzenia huba
+        addrs = self._holding_range(addr, count, fc, unit)
         refresh_asked = False
         self._observe_all()
         while True:
-            words, stale = self._image(addrs)
+            try:
+                words, stale = self._image(addrs)
+            except MissingRegister:
+                # czujnik nieżywy albo bez wartości: jedna prośba o odpytanie (bez czekania, z progiem na czujnik)
+                # — następny cykl czyta słowo z magistrali zamiast czekać na `scan_interval`; błąd bez zmian
+                await self._nudge(addrs)
+                raise
             if not stale:
                 self.stats.last_ok_mono = self._clock()
                 self.last_read_at_mono = self.image_at_mono(addrs)
@@ -515,8 +550,79 @@ class HaModbusTransport:
                 continue                       # odświeżenie mogło już dojść — sprawdź przed czekaniem
             await self._sleep(min(self.cfg.readback_poll_s, deadline - now))
 
+    async def read_fresh(self, addr: int, count: int, *, max_age_s: float, timeout_s: float,
+                         unit: int | None = None) -> list[int]:
+        """Słowa `addr … addr+count-1` ze stanów czujników stemplowanych po `teraz_utc − max_age_s` (i po
+        zapisie w toku); starszy czujnik — jedno `update_entity`; po `timeout_s` `RequestTimeout` (patrz
+        docstring modułu). Wymaganie sprawdzane dla wszystkich słów naraz, w chwili zwrotu."""
+        self._check_open()
+        addrs = self._holding_range(addr, count, FC_READ, unit)
+        for name, v in (("max_age_s", max_age_s), ("timeout_s", timeout_s)):
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"{name} must be a non-negative finite number")
+        try:
+            required = self._utcnow() - timedelta(seconds=max_age_s)
+        except OverflowError:
+            raise ValueError("max_age_s out of range") from None
+        deadline = self._clock() + timeout_s
+        refresh_asked = False
+        self._observe_all()
+        while True:
+            # czujnik nieżywy (stan odtworzony po restarcie HA / przeładowaniu `modbus`) i czujnik bez wartości
+            # (`unavailable` po błędzie odpytania, `unknown`) też dostają prośbę o odczyt — słowo dopiero ze stanu
+            # z wartością, zapisanego po bazie (`_live`) i po progu wieku
+            valueless: list[int] = []
+            words, written, cold = self._scan(addrs, valueless=valueless)
+            # bez `await` między obrazem a sprawdzeniem stempli — słowa i stemple z tej samej chwili
+            stale = sorted({*written, *cold, *valueless,
+                            *(a for a in addrs if not _fresh(self._state(self._registers[a]), required))})
+            if not stale:
+                self.stats.last_ok_mono = self._clock()
+                self.last_read_at_mono = self.image_at_mono(addrs)
+                self.stats.consecutive_timeouts = 0
+                return words
+            now = self._clock()
+            if now >= deadline:
+                # brak wartości / czujnik nieżywy — klasy błędów zwykłego odczytu, nie przekroczenie czasu łącza
+                if valueless:
+                    raise MissingRegister(valueless)
+                if cold:
+                    raise RegisterNotLive(cold)        # czujnik bez odczytu magistrali od startu — nie łącze
+                self.stats.timeouts += 1
+                self.stats.consecutive_timeouts += 1
+                raise RequestTimeout("register sensors not refreshed in time")
+            if not refresh_asked:
+                refresh_asked = True
+                held = {*(a for a in valueless if self._held(a, now)),
+                        *(a for a in cold if self._held(a, now, cold=True))}
+                if held & set(valueless):
+                    # prośba była niedawno (także ze zwykłego odczytu) — bez kolejnej i bez czekania
+                    raise MissingRegister(sorted(held & set(valueless)))
+                # czujnik nieżywy z niedawną prośbą: bez drugiej — czekamy na jej skutek do terminu
+                ask = [a for a in stale if a not in held]
+                await self._ask(ask, now)
+                continue                       # odświeżenie mogło już dojść — sprawdź przed czekaniem
+            await self._sleep(min(self.cfg.readback_poll_s, deadline - now))
+
+    def _holding_range(self, addr: int, count: int, fc: int, unit: int | None) -> range:
+        if not _int(addr) or not _int(count) or count < 1 or addr < 0 or addr + count > _U16_MAX + 1:
+            raise ValueError("register range out of bounds")
+        addrs = range(addr, addr + count)
+        if fc != FC_READ or (unit is not None and unit != self.cfg.device_address):
+            raise MissingRegister(addrs)       # mapa: tylko rejestry holding urządzenia huba
+        return addrs
+
     def _image(self, addrs: range) -> tuple[list[int], list[int]]:
-        """(słowa, adresy jeszcze nieświeże po zapisie); brak/niepoprawna wartość — wyjątek."""
+        """(słowa, adresy jeszcze nieświeże po zapisie); brak/niepoprawna wartość albo rejestr nieżywy — wyjątek."""
+        words, stale, cold = self._scan(addrs)
+        if cold:
+            raise RegisterNotLive(cold)
+        return words, stale
+
+    def _scan(self, addrs: range, *, valueless: list[int] | None = None) -> tuple[list[int], list[int], list[int]]:
+        """(słowa, adresy nieświeże po zapisie, adresy nieżywe — `_live`); brak/niepoprawna wartość — wyjątek.
+        `valueless` (świeży odczyt): czujnik obecny, ale ze stanem `unavailable`/`unknown` trafia tam zamiast do
+        braku wartości. Przy adresach nieżywych albo bez wartości słowa są niepełne — wołający ich wtedy nie zwraca."""
         words: list[int] = []
         missing: list[int] = []
         bad: list[int] = []
@@ -532,7 +638,10 @@ class HaModbusTransport:
             state = self._state(eid) if eid is not None else None
             w = _word(state)
             if w is None:
-                missing.append(a)
+                if valueless is not None and _no_value(state):
+                    valueless.append(a)
+                else:
+                    missing.append(a)
                 continue
             if w is _BAD:
                 bad.append(a)
@@ -553,9 +662,7 @@ class HaModbusTransport:
             raise MissingRegister(missing)
         if bad:
             raise RegisterValueError(bad)
-        if cold:
-            raise RegisterNotLive(cold)
-        return words, stale
+        return words, stale, cold
 
     def _observe_all(self) -> None:
         """Baza „żywości” dla WSZYSTKICH czujników mapy przy każdym odczycie (nie tylko czytanego bloku): odczyt,
@@ -615,6 +722,44 @@ class HaModbusTransport:
         if eid is None or self._problem(eid) is not None:
             return None
         return self.hass.states.get(eid)
+
+    def _held(self, addr: int, now: float, *, cold: bool = False) -> bool:
+        """Czy o odpytanie czujnika adresu proszono krócej niż `FRESH_NO_VALUE_REFRESH_S` temu. Czujnik nieżywy
+        (`cold`) — tylko dopóki prośba nie dała nowego stanu: pierwsza wartość po `unknown` jest dopiero bazą
+        (`_live`) i potrzebuje kolejnego odpytania. Czujnik bez wartości — zawsze (martwy falownik: każde
+        odpytanie kończy się nowym stanem `unavailable`)."""
+        eid = self._registers[addr]
+        asked = self._asked.get(eid)
+        if asked is None or not 0.0 <= now - asked[0] < FRESH_NO_VALUE_REFRESH_S:
+            return False
+        return not cold or not _fresh(self._state(eid), asked[1])
+
+    async def _ask(self, addrs: list[int], now: float) -> None:
+        """Prośba o odpytanie z zapisem chwili (próg) — jedna dla podanych adresów."""
+        if not addrs:
+            return
+        at = (now, self._utcnow())
+        for a in addrs:
+            self._asked[self._registers[a]] = at
+        await self._request_refresh(addrs)
+
+    async def _nudge(self, addrs: range) -> None:
+        """Zwykły odczyt bez słowa: prośba o odpytanie DOKŁADNIE czujników nieżywych albo bez wartości (obecnych,
+        spełniających warunek mapy), z progiem `FRESH_NO_VALUE_REFRESH_S` wspólnym ze świeżym odczytem."""
+        now = self._clock()
+        ask: list[int] = []
+        for a in addrs:
+            eid = self._registers.get(a)
+            if eid is None or self._problem(eid) is not None:
+                continue
+            state = self._state(eid)
+            w = _word(state)
+            if w is None and _no_value(state) and not self._held(a, now):
+                ask.append(a)
+            elif isinstance(w, int) and self.live_only and not self._live(eid, state) \
+                    and not self._held(a, now, cold=True):
+                ask.append(a)
+        await self._ask(ask, now)
 
     async def _request_refresh(self, addrs: list[int]) -> None:
         """Jedna prośba o odpytanie czujników (bez czekania); porażka = czekamy na zwykłe odpytanie."""

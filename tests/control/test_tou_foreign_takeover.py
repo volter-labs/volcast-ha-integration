@@ -348,19 +348,24 @@ async def test_unknown_outcome_write_has_no_reference_and_is_restored_after_rest
         failed = []
         real = ex._writer.async_write
 
+        lock = r.h.conn._poll_lock
+
         async def write(w):
             out = await real(w)
             if not failed and w.key.startswith("tou."):
                 failed.append(w.key)
+                # Odpytywanie w toku od tej chwili: powrót po przerwanej sekwencji nie dostaje świeżego odczytu
+                # (hub: świeży blok programów przed zapisem planu jeszcze przeszedł).
+                await lock.acquire()
                 return W_ERROR                                          # ramka doszła, wynik nieznany
             return out
         ex._writer.async_write = write
         r.h.conn.fresh_wait_s = 0.2
-        await r.h.conn._poll_lock.acquire()
         try:
             await ex.async_tick()
         finally:
-            r.h.conn._poll_lock.release()
+            if lock.locked():
+                lock.release()
         assert failed and ex.owned and ex._tou_restore_pending
         assert failed[0] not in ex._memory.last_written and failed[0] not in ex._state.tou_written
         ex._writer.async_write = real
