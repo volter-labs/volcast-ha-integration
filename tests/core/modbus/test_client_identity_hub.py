@@ -9,6 +9,7 @@ from custom_components.volcast.const import STOP_WRITE_TIMEOUT_S
 from custom_components.volcast.core.modbus import client as client_mod
 from custom_components.volcast.core.modbus.client import RegisterClient
 from custom_components.volcast.core.modbus.identity import device_fingerprint
+from custom_components.volcast.core.modbus.writer import PRE_WRITE_REFRESH_TIMEOUT_S
 from custom_components.volcast.core.profile import load_builtin
 from custom_components.volcast.core.registers import RegisterImage
 from custom_components.volcast.core.transports.ha_modbus import HaModbusConfig, HaModbusTransport
@@ -32,11 +33,12 @@ def _expected(words: dict[int, int]) -> str | None:
     return device_fingerprint(SALT, DEYE, RegisterImage(dict(words)))
 
 
-def _hub(clock: FakeClock, words: dict[int, int]) -> tuple[Inverter, RegisterClient]:
+def _hub(clock: FakeClock, words: dict[int, int], *, live: bool = True) -> tuple[Inverter, RegisterClient]:
     inv = Inverter(clock, words)
     t = HaModbusTransport(inv.hass, HaModbusConfig(hub="deye_hub", device_address=1, registers=inv.entities),
                           clock=clock, sleep=clock.sleep, utcnow=inv.utcnow)
-    inv.poll_all()                                  # pierwsze odpytanie po starcie (stany „żywe”)
+    if live:
+        inv.poll_all()                              # pierwsze odpytanie po starcie (stany „żywe”)
     return inv, RegisterClient(t, DEYE, clock=clock, salt=SALT)
 
 
@@ -44,10 +46,11 @@ def _updates(inv: Inverter) -> list[set[str]]:
     return [set(c[2]["entity_id"]) for c in inv.hass.services.calls if c[:2] == ("homeassistant", "update_entity")]
 
 
-def test_identity_always_refreshed_with_hub_wait_within_half_the_stop_budget():
+def test_identity_always_refreshed_and_fits_the_stop_budget_with_the_pre_write_read():
     # sprawdzanie rzadkie (start, co godzinę przed sesją zapisów, po zdarzeniu łącza) — zawsze świeże słowa
     assert client_mod.IDENTITY_FRESH_MAX_AGE_S == 0.0
-    assert 0 < client_mod.IDENTITY_FRESH_TIMEOUT_S <= STOP_WRITE_TIMEOUT_S / 2
+    # przy zatrzymaniu: tożsamość (gdy wypada) + odczyt przed zapisem + zamek pisarza i ramka (≥ 2 s) w budżecie
+    assert 0 < client_mod.IDENTITY_FRESH_TIMEOUT_S + PRE_WRITE_REFRESH_TIMEOUT_S + 2.0 <= STOP_WRITE_TIMEOUT_S
 
 
 @pytest.mark.asyncio
@@ -92,6 +95,28 @@ async def test_hub_identity_fails_without_refresh_instead_of_using_stale_words()
     assert _updates(inv)                            # prośba była
     # bloki czekają równolegle: wspólny limit, nie limit × liczba bloków
     assert clock.now - start < 2 * client_mod.IDENTITY_FRESH_TIMEOUT_S
+
+
+@pytest.mark.asyncio
+async def test_hub_identity_right_after_ha_restart_forces_the_first_bus_read():
+    # po restarcie HA stany czujników to odtworzenia (nie odczyt magistrali); czujnik tożsamości co 3600 s
+    clock = FakeClock()
+    old = _words()
+    inv, client = _hub(clock, old, live=False)
+    new = _words(r3=old[SERIAL] ^ 0x0101)
+    inv.bank.update(new)
+
+    assert await client.read_identity() == _expected(new)
+    assert set().union(*_updates(inv)) == {inv.entities[a] for a in IDENTITY_ADDRS}
+
+
+@pytest.mark.asyncio
+async def test_hub_identity_right_after_ha_restart_without_a_refresh_is_unreadable():
+    clock = FakeClock()
+    inv, client = _hub(clock, _words(), live=False)
+    inv.refresh_on_request = False
+    assert await client.read_identity() is None     # nigdy odcisk z odtworzonego stanu
+    assert _updates(inv)
 
 
 class _FreshOnly:

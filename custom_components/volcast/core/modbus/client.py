@@ -69,10 +69,11 @@ _DEFAULT_TIMEOUT_S = 2.0
 # przed sesją zapisów, po zdarzeniu łącza, przy niezgodności co 10 min) — wiek 0 = zawsze odczyt z falownika
 # (jedno `update_entity` na blok), nigdy potwierdzenie słowem sprzed zmiany urządzenia pod adresem.
 IDENTITY_FRESH_MAX_AGE_S = 0.0
-# Najdłuższe czekanie na to odświeżenie (bloki równolegle, wspólny limit) — jak odczyt przed zapisem pisarza:
-# tożsamość bywa sprawdzana tuż przed zapisem trybu neutralnego przy zatrzymaniu (budżet 10 s). Deye: 8
-# czujników, wolna bramka RS485 ok. 1,2 s. Brak świeżego stanu w czasie = tożsamość nieczytelna (None).
-IDENTITY_FRESH_TIMEOUT_S = 5.0
+# Najdłuższe czekanie na to odświeżenie (bloki równolegle, wspólny limit). Przy zatrzymaniu sprawdzenie (gdy
+# wypada — co godzinę albo po zdarzeniu łącza) idzie przed odczytem pisarza (5 s) i zapisem trybu neutralnego, w
+# budżecie 10 s: 3 + 5 zostawia ≥ 2 s na zamek pisarza i ramkę. Deye: 8 czujników, wolna bramka RS485 ok. 1,2 s
+# (2,5× zapasu). Brak świeżego stanu w czasie = tożsamość nieczytelna (None) — ponowienie w następnym sprawdzeniu.
+IDENTITY_FRESH_TIMEOUT_S = 3.0
 
 
 def _utcnow() -> datetime:

@@ -15,7 +15,9 @@ Warstwa HA robi wyłącznie I/O i cykl życia; decyzje są w rdzeniu (`core/`).
   (`identity_check_due`). Zdarzenie łącza albo wiek potwierdzenia → `pending` aż do udanego
   ponownego sprawdzenia (bez nowych odczytów stanu). `mismatch` → odczyt znika (sensory
   niedostępne), odczyty wstrzymane poza sprawdzaniem tożsamości co 10 min, zgłoszenie w Naprawach.
-  Zapisy i decyzje trybu próbnego wymagają `identity == "confirmed"` (rozstrzyga wykonawca).
+  Zapisy i decyzje trybu próbnego wymagają `identity == "confirmed"` (rozstrzyga wykonawca). Hub HA: tożsamość
+  czytana świeżo (prośba o odczyt czujników), po nieudanym sprawdzeniu następne najwcześniej po
+  `IDENTITY_HUB_RETRY_S`, równoczesne sprawdzenia — jedno.
 * Odpytywanie z zegara HA biegnie na pętli zdarzeń (`@callback`), zadanie w tle wpisu.
 
 * Cel przez hub `modbus` HA (`transport: ha_modbus`, `hub`, `unit_id`): ten sam `kind == "direct"` i te
@@ -77,6 +79,11 @@ RETRY_MAX_S = 600.0                 # potem co 2×, najwyżej co 10 min
 START_RETRIES = 5                   # nieoczekiwany wyjątek przy starcie: tyle prób, potem do przeładowania
 START_FAILED = "start_failed"
 IDENTITY_RETRY_S = 600.0            # przy niezgodnej tożsamości — tylko sprawdzanie co 10 min
+# hub: tożsamość czytana świeżo (`update_entity` czujników tożsamości, Deye 8). Po NIEUDANYM sprawdzeniu następne
+# najwcześniej po tylu sekundach — odpytywanie co 10 s i bramka wykonawcy nie dokładają próśb do kolejki huba
+# (HA `modbus` odświeża czujniki po jednym, wspólnie z resztą czujników użytkownika): najwyżej ok. 0,13 zapytania/s
+# zamiast ok. 0,8. 60 s = cykl wykonawcy, więc odzyskany hub jest potwierdzony najpóźniej w następnym cyklu.
+IDENTITY_HUB_RETRY_S = 60.0
 IDENTITY_UDP_MAX_AGE_S = 3600.0     # UDP (bez połączenia): tożsamość co godzinę
 IDENTITY_MAX_AGE_S = 3600.0         # przed sesją zapisów: potwierdzenie nie starsze niż godzina
 TIMEOUT_STREAK = 3
@@ -348,6 +355,9 @@ class DirectConnection:
         self._last_static: float | None = None
         self._identity_at: float | None = None
         self._identity_tried: float | None = None
+        # hub: chwila ostatniego NIEUDANEGO sprawdzenia tożsamości (None po udanym) i sprawdzenie w toku
+        self._identity_failed_at: float | None = None
+        self._identity_inflight: asyncio.Future | None = None
         self._recheck = False
         self._seen_reconnects = 0
         # ponowne połączenia wywołane przekroczeniem czasu odczytu opcjonalnego (limity chmury) — oczekiwane
@@ -679,6 +689,7 @@ class DirectConnection:
         self.client = RegisterClient(transport, self.profile, clock=self._clock, utcnow=self._utcnow, salt=self._salt,
                                      unreadable=self.unreadable | self.unsupported | self._optional_off,
                                      record=self.trial)
+        self._identity_failed_at = None                  # nowy klient: pierwsze sprawdzenie od razu
         await self.async_confirm_identity()
         if self._stopped:                                # stop w trakcie potwierdzania: bez zegara
             await self._release()
@@ -1023,14 +1034,31 @@ class DirectConnection:
             self.identity = "unknown"
             return self.identity
         now = self._clock()
+        if self.hub_mode:
+            if self._identity_inflight is not None:
+                # hub: drugie sprawdzenie w tym samym czasie (odpytywanie i bramka wykonawcy) czeka na pierwsze
+                await asyncio.shield(self._identity_inflight)
+                return self.identity
+            failed = self._identity_failed_at
+            if failed is not None and 0.0 <= now - failed < IDENTITY_HUB_RETRY_S:
+                self._hub_binding_lost()
+                return self.identity         # po nieudanym sprawdzeniu — bez nowej prośby do huba przed czasem
         self._identity_tried = now
         if self._hub_binding_lost():
             return self.identity             # czujniki (także tożsamości) nie czytają dowodnie z celu zapisu
+        inflight = asyncio.get_running_loop().create_future() if self.hub_mode else None
+        self._identity_inflight = inflight
         try:
-            fp = await self.client.read_identity()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Volcast direct identity read failed: %s", type(err).__name__)
-            fp = None
+            try:
+                fp = await self.client.read_identity()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Volcast direct identity read failed: %s", type(err).__name__)
+                fp = None
+        finally:
+            if inflight is not None:
+                self._identity_inflight = None
+                inflight.set_result(None)
+        self._identity_failed_at = now if fp is None and self.hub_mode else None
         self._observe_link()
         previous = self.identity
         if fp is None or self._stopped:
