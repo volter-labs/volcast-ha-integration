@@ -1,11 +1,14 @@
 """Diagnostyka wpisu: raport wykrywania tak, klucz API nigdy."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from custom_components.volcast.const import DOMAIN
+from custom_components.volcast.core.guard_state import WriteBudget
 from custom_components.volcast.diagnostics import async_get_config_entry_diagnostics
 
 pytestmark = pytest.mark.asyncio
@@ -86,3 +89,42 @@ async def test_diagnostics_readings_report_error_keeps_control_section():
     out = await async_get_config_entry_diagnostics(hass, entry)
     assert out["control"]["profile"] == "goodwe-et"
     assert out["control"]["readings_source"] == {"error": "RuntimeError"}
+
+
+@dataclass
+class _Stats:
+    requests: int = 0
+
+
+def _direct_hass(budget, now):
+    """Połączenie bezpośrednie z prawdziwym `WriteBudget` i atrapami reszty (tylko sekcja `nvm`)."""
+    memory = SimpleNamespace(budget=budget, tou_safety_offs=[], budget_restore_ineffective=False)
+    ex = SimpleNamespace(_memory=memory, _utcnow=lambda: now, last_decision=None,
+                         exec_summary=lambda: {}, tou_preview=None, foreign_changes=[])
+    profile = SimpleNamespace(id="goodwe-et")
+    conn = SimpleNamespace(profile=profile, target={"transport": "goodwe_udp"}, refused=lambda: None,
+                           identity=None, stats=_Stats(), monitor=SimpleNamespace(state="ok", reason=None),
+                           static_conflicts=(), unreadable=(), trial=False, conflict=False, reading=object(),
+                           map_report=None, client=None)
+    rt = SimpleNamespace(executor=ex, choice=SimpleNamespace(profile=profile, integration_domain="goodwe"),
+                         mapped={}, telemetry=None, direct=conn, last_probe=[])
+    entry = SimpleNamespace(entry_id="e1", version=1, data={"api_key": API_KEY}, options={})
+    hass = SimpleNamespace(data={DOMAIN: {"e1": {"control": rt, "discovery": None}},
+                                 "device_registry": SimpleNamespace(devices={})})
+    return hass, entry
+
+
+async def test_diagnostics_nvm_counts_per_register_and_keeps_keys():
+    now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+    budget = WriteBudget(per_key=5, total=20,
+                         registers={"power_w": 40001, "tou_enable": 40010, "tou_word": 40010})
+    for key in ("power_w", "tou_enable", "tou_word", "soc"):
+        budget.note(key, now.timestamp())
+    hass, entry = _direct_hass(budget, now)
+    nvm = (await async_get_config_entry_diagnostics(hass, entry))["control"]["direct"]["nvm"]
+    # klucze tego samego rejestru (włącznik i słowo powrotu) sumują się; klucz spoza mapy liczy się sam
+    assert nvm["registers"] == {"40001": 1, "40010": 2, "soc": 1}
+    assert nvm["keys"] == {"power_w": 1, "tou_enable": 1, "tou_word": 1, "soc": 1}
+    assert nvm["total"] == 4 and nvm["hit"] is False and nvm["safety_offs"] == 0
+    assert nvm["restore_ineffective"] is False and nvm["safety_off_capped"] is False
+    assert nvm["reserve"] is None
