@@ -134,9 +134,8 @@ def _direct(rt: Any, conn: Any) -> dict:
         "static_conflicts": list(conn.static_conflicts),
         "probe": probe.to_dict() if probe is not None else None,
         "echo_only": sorted(conn.unreadable),
-        # `reserve` (ramki następnej sekwencji z rezerwą powrotu) — brak taniego źródła poza `_budget_blocked`
         "nvm": {"keys": keys, "total": sum(keys.values()), "registers": _register_counts(budget, keys),
-                "reserve": None, "hit": bool(getattr(budget, "hit", False)),
+                "hit": bool(getattr(budget, "hit", False)),
                 "safety_offs": len(getattr(memory, "tou_safety_offs", ()) or ()),
                 "safety_off_capped": len(getattr(memory, "tou_safety_offs", ()) or ()) >= SAFETY_OFF_CAP,
                 "restore_ineffective": bool(getattr(memory, "budget_restore_ineffective", False))},

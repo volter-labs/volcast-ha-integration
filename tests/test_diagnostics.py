@@ -127,4 +127,3 @@ async def test_diagnostics_nvm_counts_per_register_and_keeps_keys():
     assert nvm["keys"] == {"power_w": 1, "tou_enable": 1, "tou_word": 1, "soc": 1}
     assert nvm["total"] == 4 and nvm["hit"] is False and nvm["safety_offs"] == 0
     assert nvm["restore_ineffective"] is False and nvm["safety_off_capped"] is False
-    assert nvm["reserve"] is None
