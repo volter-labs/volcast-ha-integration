@@ -67,7 +67,7 @@ class NvmBudget:
     window_s: float
     per_key: int
     total: int
-    # klucz zapisu → rejestr (adres; `(unit_id, adres)` przy własnym adresie urządzenia): `per_key`
+    # klucz zapisu → rejestr (adres; `(unit_id, adres)` przy własnym `unit_id` klucza): `per_key`
     # liczy ramki per rejestr. Dane pochodne z `$.write`, nie konfiguracja budżetu — poza porównaniem.
     registers: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}), compare=False)
 
@@ -182,7 +182,7 @@ def profile_from_dict(raw: dict, *, origin: str = ORIGIN_FEED) -> Profile:
         power_tolerance_w=float(tou.get("power_tolerance_w", 0)),
         tou_field_order=tuple(tou.get("field_order", ())),
         modbus=_modbus_spec(raw["modbus"]),
-        nvm_budget=_nvm_budget(wp.get("nvm_budget"), raw.get("write") or {}, raw["unit_id"]),
+        nvm_budget=_nvm_budget(wp.get("nvm_budget"), raw.get("write") or {}),
         readback_settle_s=float(wp.get("readback_settle_s", DEFAULT_READBACK_SETTLE_S)),
         work_mode=_work_mode(raw.get("work_mode")),
         power_by_direction=wp.get("power_by_direction", False),
@@ -264,18 +264,19 @@ def _modbus_spec(m: Mapping[str, Any]) -> ModbusSpec:
     )
 
 
-def _nvm_budget(b: Mapping[str, Any] | None, write: Mapping[str, Any], unit_id: int) -> NvmBudget | None:
+def _nvm_budget(b: Mapping[str, Any] | None, write: Mapping[str, Any]) -> NvmBudget | None:
     if b is None:
         return None
     return NvmBudget(window_s=float(b["window_h"]) * 3600.0, per_key=b["per_key"], total=b["total"],
-                     registers=_write_registers(write, unit_id))
+                     registers=_write_registers(write))
 
 
-def _write_registers(write: Mapping[str, Any], unit_id: int) -> Mapping[str, Any]:
-    """Klucz zapisu → rejestr, jak adresuje go pisarz (`expected_address`): pola programów
-    `tou.<i>.<pole>` = adres pola + i − 1 (bity jednego słowa flag dzielą rejestr), `tou_word`
-    (powrót surowego słowa) = rejestr włącznika `tou_enable`. Własny `unit_id` klucza różny od
-    adresu połączenia = inne urządzenie, więc inny rejestr."""
+def _write_registers(write: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Klucz zapisu → rejestr, dokładnie jak adresuje go pisarz (`expected_address`,
+    `expected_layout`): pola programów `tou.<i>.<pole>` = adres pola + i − 1 (bity jednego słowa
+    flag dzielą rejestr); włącznik `tou_enable` i `tou_word` (powrót surowego słowa) = ten sam
+    rejestr — oba, jak pola programów, zawsze na adres połączenia. Pozostałe klucze: adres, a przy
+    własnym `unit_id` w profilu `(unit_id, adres)` — pisarz wysyła wtedy na ten adres urządzenia."""
     out: dict[str, Any] = {}
     for key, spec in write.items():
         if not isinstance(spec, Mapping):
@@ -289,8 +290,7 @@ def _write_registers(write: Mapping[str, Any], unit_id: int) -> Mapping[str, Any
         addr = spec.get("addr")
         if not isinstance(addr, int):
             continue
-        unit = spec.get("unit_id", unit_id)
-        out[key] = addr if unit == unit_id else (unit, addr)
+        out[key] = addr if key == "tou_enable" or "unit_id" not in spec else (spec["unit_id"], addr)
     if "tou_enable" in out:
         out["tou_word"] = out["tou_enable"]
     return MappingProxyType(out)

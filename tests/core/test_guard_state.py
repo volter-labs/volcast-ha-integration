@@ -2,7 +2,7 @@
 import pytest
 
 from custom_components.volcast.core.guard_state import DirectionLimiter, WriteBudget, WriteThrottle
-from custom_components.volcast.core.profile import load_builtin
+from custom_components.volcast.core.profile import _write_registers, load_builtin
 
 P = {"mode": "sell_power", "power_w": 2500.0, "soc_min": 20.0, "export_limit_enabled": 1.0}
 
@@ -341,6 +341,18 @@ def test_deye_profile_register_map():
     # pola bitowe jednego słowa programu — ten sam rejestr
     assert regs["tou.3.grid_charge"] == regs["tou.3.sell"] == 174
     assert "tou.7.soc" not in regs
+
+
+def test_register_map_follows_writer_addressing():
+    # Włącznik i słowo powrotu pisarz wysyła zawsze na adres połączenia (jak pola programów);
+    # klucz z własnym `unit_id` — na ten adres urządzenia, także gdy równy domyślnemu z profilu.
+    write = {"tou_program": {"count": 1, "soc": {"addr": 166, "encode": "percent"}},
+             "tou_enable": {"addr": 146, "unit_id": 2, "enable_bit": 0},
+             "mode": {"addr": 10, "unit_id": 1}, "power_w": {"addr": 11}}
+    regs = _write_registers(write)
+    assert regs["tou_enable"] == regs["tou_word"] == 146
+    assert regs["tou.1.soc"] == 166 and regs["power_w"] == 11
+    assert regs["mode"] == (1, 10)
 
 
 def test_profile_without_shared_registers_keeps_per_key_behaviour():
