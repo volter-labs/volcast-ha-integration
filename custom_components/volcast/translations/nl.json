@@ -578,8 +578,8 @@
       "description": "Volcast kan de sensoren van de tijdvensterprogramma's van de omvormer al enige tijd niet lezen en kan het plan dus niet volgen. Controleer de Modbus-hub en de scaninterval van de sensoren zoals in de sjabloon beschreven en wacht op de volgende cyclus; deze melding verdwijnt zodra de programma's weer leesbaar zijn."
     },
     "tou_schedule_left_off": {
-      "title": "Omvormerschema van Volcast blijft uit",
-      "description": "Het tijdvensterschema van de omvormer staat al meer dan 30 minuten uit na een beveiligingsuitschakeling of herstel, dus de omvormer werkt in eigen verbruik. Na een geslaagde herschrijving wordt het automatisch weer ingeschakeld. Blijft het uit, controleer dan de tijdvensterprogramma's van de omvormer en of een andere app ze wijzigt."
+      "title": "Omvormerschema van Volcast niet hersteld",
+      "description": "Het tijdvensterschema van de omvormer staat al meer dan 30 minuten uit na een beveiligingsuitschakeling, of de terugkeer naar uw eigen tijdvensterprogramma's is niet voltooid (bijvoorbeeld nadat de Volcast-besturing is uitgeschakeld). De omvormer werkt mogelijk in eigen verbruik of nog op de programma's van Volcast. Volcast probeert het elke cyclus opnieuw; deze melding verdwijnt zodra het schema weer aan staat of uw programma's zijn hersteld. Blijft ze staan, controleer dan de tijdvensterprogramma's van de omvormer en of een andere app ze wijzigt."
     },
     "control_record_dropped": {
       "title": "Volcast kon de omvormer niet terugzetten naar de vorige instellingen",

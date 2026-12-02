@@ -578,8 +578,8 @@
       "description": "Volcast no puede leer desde hace un tiempo los sensores de los programas de franjas horarias del inversor, por lo que no puede seguir el plan. Revise el hub Modbus y los intervalos de sondeo de los sensores según la plantilla y espere al siguiente ciclo; este aviso desaparece cuando los programas vuelvan a poder leerse."
     },
     "tou_schedule_left_off": {
-      "title": "Programación del inversor de Volcast sigue apagada",
-      "description": "La programación por franjas horarias del inversor lleva más de 30 minutos apagada tras un apagado de protección o una restauración, por lo que el inversor funciona en autoconsumo. Se volverá a encender automáticamente tras una reescritura correcta. Si sigue apagada, revise los programas de franjas horarias del inversor y si otra aplicación los modifica."
+      "title": "Programación del inversor de Volcast sin restaurar",
+      "description": "Desde hace más de 30 minutos la programación por franjas horarias del inversor sigue apagada tras un apagado de protección, o la vuelta a sus propios programas de franjas horarias no ha terminado (por ejemplo, tras desactivar el control de Volcast). El inversor puede estar en autoconsumo o seguir con los programas de Volcast. Volcast lo reintenta en cada ciclo; este aviso desaparece cuando la programación vuelve a estar encendida o sus programas se restauran. Si sigue, revise los programas de franjas horarias del inversor y si otra aplicación los modifica."
     },
     "control_record_dropped": {
       "title": "Volcast no pudo devolver el inversor a sus ajustes anteriores",

@@ -594,8 +594,8 @@
       "description": "Volcast has not been able to read the inverter's time-of-use program sensors for a while, so it can't follow the plan. Check the Modbus hub and the sensor scan intervals as described in the template, then wait for the next cycle; this notice disappears once the programs can be read again."
     },
     "tou_schedule_left_off": {
-      "title": "Volcast inverter schedule stayed off",
-      "description": "The inverter's time-of-use schedule has been off for over 30 minutes after a protective switch-off or restore, so the inverter is in self-consumption. It switches back on automatically after a successful rewrite. If it stays off, check the inverter's time-of-use programs and whether another app changes them."
+      "title": "Volcast inverter schedule not restored",
+      "description": "For over 30 minutes the inverter's time-of-use schedule has stayed off after a protective switch-off, or the return to your own time-of-use programs has not finished (for example after Volcast control was turned off). The inverter may be in self-consumption or still on Volcast's programs. Volcast keeps retrying each cycle; this notice clears once the schedule is back on or your programs are restored. If it stays, check the inverter's time-of-use programs and whether another app changes them."
     },
     "control_record_dropped": {
       "title": "Volcast could not return the inverter to its previous settings",

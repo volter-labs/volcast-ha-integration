@@ -578,8 +578,8 @@
       "description": "Há algum tempo o Volcast não consegue ler os sensores dos programas de janelas de horário do inversor, então não pode seguir o plano. Verifique o hub Modbus e os intervalos de leitura dos sensores conforme o modelo e aguarde o próximo ciclo; este aviso desaparece quando os programas voltarem a ser legíveis."
     },
     "tou_schedule_left_off": {
-      "title": "Programação do inversor do Volcast continua desligada",
-      "description": "A programação por janelas de horário do inversor está desligada há mais de 30 minutos após um desligamento de proteção ou uma restauração, então o inversor funciona em autoconsumo. Ela volta a ligar automaticamente após uma regravação bem-sucedida. Se continuar desligada, verifique os programas de janelas de horário do inversor e se outro aplicativo os altera."
+      "title": "Programação do inversor do Volcast não restaurada",
+      "description": "Há mais de 30 minutos a programação por janelas de horário do inversor continua desligada após um desligamento de proteção, ou a volta aos seus próprios programas de janelas de horário não terminou (por exemplo, depois de desligar o controle do Volcast). O inversor pode estar em autoconsumo ou ainda com os programas do Volcast. O Volcast tenta novamente a cada ciclo; este aviso some quando a programação voltar a ficar ligada ou seus programas forem restaurados. Se continuar, verifique os programas de janelas de horário do inversor e se outro aplicativo os altera."
     },
     "control_record_dropped": {
       "title": "O Volcast não conseguiu restaurar o inversor nas configurações anteriores",

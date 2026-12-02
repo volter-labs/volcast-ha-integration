@@ -747,6 +747,38 @@ async def test_tou_failed_rewrite_restores_owner_programs(make_hass, rtu_tcp_sim
 
 
 @pytest.mark.asyncio
+async def test_unfinished_handback_restore_raises_left_off_and_keeps_the_marker(make_hass, rtu_tcp_sim, deye_bank,
+                                                                                issues):
+    """Zgoda cofnięta, pole programu odrzucane przy powrocie: OFF powrotu doszło, słowo właściciela nie —
+    harmonogram zostaje wyłączony przy zamkniętych bramkach. Zgłoszenie po 30 min, znacznik przeżywa restart,
+    znika po udanym powrocie."""
+    before = deye_bank.read(146, 32)
+    h = await _deye(make_hass, rtu_tcp_sim).start(raw=TOU_RAW)
+    try:
+        await h.ex.async_tick()
+        assert h.ex.owned and deye_bank.read(167, 1)[0] != before[167 - 146]
+        deye_bank.ignore_writes.add(167)
+        await h.ex.async_set_consent(False)
+        await h.cycle()
+        assert h.ex.owned and h.ex.last_decision.reason == "restore_failed"
+        assert not deye_bank.read(146, 1)[0] & 1                  # OFF powrotu doszło
+        assert h.ex._state.tou_off_at is not None
+        for _ in range(6):
+            await h.cycle(300.0)
+        assert "tou_schedule_left_off" in issues.keys()           # bez otwartych bramek
+        await h.restart()
+        assert h.ex._state.tou_off_at is not None and h.ex.owned
+        deye_bank.ignore_writes.discard(167)
+        await h.cycle(300.0)
+        assert not h.ex.owned and deye_bank.read(146, 32) == before
+        assert h.ex._state.tou_off_at is None
+        assert issues.keys().count("tou_schedule_left_off") == 1    # zatrzymanie je usunęło, bez ponownego
+        assert "tou_schedule_left_off_e1" in issues.deleted
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
 async def test_tou_commit_uses_time_after_the_write_sequence(make_hass, rtu_tcp_sim, deye_bank, issues):
     h = await _deye(make_hass, rtu_tcp_sim).start(raw=TOU_RAW)
     try:

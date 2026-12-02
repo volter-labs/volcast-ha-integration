@@ -5,7 +5,7 @@ is unchanged; stay on it unless you were invited to the 2.0 beta.
 
 ## What's new
 
-- **Two new Repairs issues** — one warns when the time-of-use program sensors stop refreshing, so control cannot follow the plan. The other warns when the schedule has been off for more than 30 minutes after a protective switch-off or an unfinished restore of the owner's programs.
+- **Two new Repairs issues** — one warns when the time-of-use program sensors stop refreshing, so control cannot follow the plan. The other warns when, for more than 30 minutes, the schedule has stayed off after a protective switch-off or the return to the owner's programs has not finished — also after Volcast control was turned off, and the 30 minutes keep counting across a Home Assistant restart. It clears once the schedule is back on or the owner's programs are restored.
 - **Write-budget Repairs issue covers the daily limit too** — the existing write-budget Repairs issue also explains when the integration is close to the daily limit, not only when the limit has been reached.
 - **Diagnostics show write counts per register** — the direct-control section of the diagnostics now lists the frames written in the current window for each register, next to the existing per-key counts.
 

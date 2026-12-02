@@ -578,8 +578,8 @@
       "description": "Volcast n'arrive plus à lire depuis un moment les capteurs des programmes horaires de l'onduleur et ne peut donc pas suivre le plan. Vérifiez le hub Modbus et les intervalles d'interrogation des capteurs selon le modèle, puis attendez le cycle suivant ; cet avis disparaît dès que les programmes sont de nouveau lisibles."
     },
     "tou_schedule_left_off": {
-      "title": "Programmation de l'onduleur Volcast toujours désactivée",
-      "description": "La programmation horaire de l'onduleur est désactivée depuis plus de 30 minutes après une coupure de protection ou une restauration, l'onduleur fonctionne donc en autoconsommation. Elle se réactive automatiquement après une réécriture réussie. Si elle reste désactivée, vérifiez les programmes horaires de l'onduleur et si une autre application les modifie."
+      "title": "Programmation de l'onduleur Volcast non restaurée",
+      "description": "Depuis plus de 30 minutes, la programmation horaire de l'onduleur reste désactivée après une coupure de protection, ou le retour à vos propres programmes horaires n'est pas terminé (par exemple après la désactivation du pilotage Volcast). L'onduleur peut fonctionner en autoconsommation ou encore suivre les programmes de Volcast. Volcast réessaie à chaque cycle ; ce signalement disparaît dès que la programmation est réactivée ou que vos programmes sont restaurés. S'il persiste, vérifiez les programmes horaires de l'onduleur et si une autre application les modifie."
     },
     "control_record_dropped": {
       "title": "Volcast n'a pas pu remettre l'onduleur dans ses réglages précédents",

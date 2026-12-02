@@ -578,8 +578,8 @@
       "description": "Volcast už nejaký čas nedokáže čítať senzory časových programov striedača, a preto nemôže plán dodržiavať. Skontrolujte hub Modbus a intervaly dopytovania senzorov podľa šablóny a počkajte na ďalší cyklus; toto upozornenie zmizne, keď sa programy znova dajú prečítať."
     },
     "tou_schedule_left_off": {
-      "title": "Plán striedača Volcast zostáva vypnutý",
-      "description": "Časový plán striedača je vypnutý už vyše 30 minút po ochrannom vypnutí alebo obnovení, takže striedač pracuje vo vlastnej spotrebe. Po úspešnom prepísaní sa automaticky znova zapne. Ak zostane vypnutý, skontrolujte časové programy striedača a či ich nemení iná aplikácia."
+      "title": "Plán striedača Volcast nebol obnovený",
+      "description": "Už vyše 30 minút zostáva časový plán striedača vypnutý po ochrannom vypnutí, alebo sa nedokončil návrat k vašim časovým programom (napríklad po vypnutí riadenia Volcast). Striedač môže pracovať vo vlastnej spotrebe alebo stále podľa programov Volcast. Volcast to skúša znova v každom cykle; toto hlásenie zmizne, keď bude plán znova zapnutý alebo budú vaše programy obnovené. Ak nezmizne, skontrolujte časové programy striedača a či ich nemení iná aplikácia."
     },
     "control_record_dropped": {
       "title": "Volcast nemohol vrátiť striedač do predchádzajúceho nastavenia",

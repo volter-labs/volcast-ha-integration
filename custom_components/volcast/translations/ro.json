@@ -578,8 +578,8 @@
       "description": "De ceva timp Volcast nu poate citi senzorii programelor pe intervale orare ale invertorului, deci nu poate urma planul. Verificați hubul Modbus și intervalele de interogare ale senzorilor conform șablonului, apoi așteptați următorul ciclu; această notificare dispare când programele pot fi citite din nou."
     },
     "tou_schedule_left_off": {
-      "title": "Programul invertorului Volcast rămâne oprit",
-      "description": "Programul pe intervale orare al invertorului este oprit de peste 30 de minute după o oprire de protecție sau o restaurare, deci invertorul funcționează în autoconsum. Se repornește automat după o rescriere reușită. Dacă rămâne oprit, verificați programele pe intervale orare ale invertorului și dacă o altă aplicație le modifică."
+      "title": "Programul invertorului Volcast nu a fost restaurat",
+      "description": "De peste 30 de minute programul pe intervale orare al invertorului rămâne oprit după o oprire de protecție sau revenirea la propriile programe pe intervale orare nu s-a încheiat (de exemplu după dezactivarea controlului Volcast). Invertorul poate funcționa în autoconsum sau încă după programele Volcast. Volcast reîncearcă la fiecare ciclu; această notificare dispare când programul este din nou pornit sau programele dumneavoastră sunt restaurate. Dacă rămâne, verificați programele pe intervale orare ale invertorului și dacă o altă aplicație le modifică."
     },
     "control_record_dropped": {
       "title": "Volcast nu a putut readuce invertorul la setările anterioare",
