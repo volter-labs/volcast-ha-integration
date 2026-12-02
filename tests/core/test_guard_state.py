@@ -1,7 +1,8 @@
 """Guardy ze stanem — port testów I-6/I-8 i uzgadniania referencyjnego wykonawcy."""
 import pytest
 
-from custom_components.volcast.core.guard_state import DirectionLimiter, WriteThrottle
+from custom_components.volcast.core.guard_state import DirectionLimiter, WriteBudget, WriteThrottle
+from custom_components.volcast.core.profile import load_builtin
 
 P = {"mode": "sell_power", "power_w": 2500.0, "soc_min": 20.0, "export_limit_enabled": 1.0}
 
@@ -264,3 +265,86 @@ def test_unknown_direction_makes_any_next_change_count():
     d.mark_unknown()
     d.record("charge", 20.0)
     assert d.allows("discharge", 30.0) is True and len(d._changes) == 2
+
+
+# ── budżet NVM per rejestr: klucze o tym samym adresie współdzielą licznik `per_key` ──
+
+NOW = 1_790_000_000.0
+SAME_146 = {"tou_enable": 146, "tou_word": 146}
+
+
+def test_two_keys_on_one_register_share_per_key_counter():
+    b = WriteBudget(per_key=48, total=400, registers=SAME_146)
+    for i in range(24):
+        b.note("tou_enable", NOW + 2 * i)
+        b.note("tou_word", NOW + 2 * i + 1)
+    # 48 ramek do rejestru 146 łącznie — oba klucze zablokowane
+    assert b.exhausted({"tou_enable", "tou_word"}, NOW + 100) == {"tou_enable", "tou_word"}
+    assert b.would_exceed("tou_enable", NOW + 100) and b.would_exceed("tou_word", NOW + 100)
+    assert b.hit is True
+
+
+def test_register_counter_below_limit_lets_both_keys_through():
+    b = WriteBudget(per_key=48, total=400, registers=SAME_146)
+    for i in range(47):
+        b.note("tou_enable" if i % 2 else "tou_word", NOW + i)
+    assert b.exhausted({"tou_enable", "tou_word"}, NOW + 100) == set()
+    assert b.hit is False
+
+
+def test_persisted_key_entries_count_toward_their_register():
+    # Stary `nvm_log` (sprzed liczenia per rejestr) — wpisy z kluczami, nie adresami.
+    raw = [["tou_enable", NOW + i] for i in range(30)] + [["tou_word", NOW + 30 + i] for i in range(18)]
+    b = WriteBudget.from_list(raw, 48, 400, 86400.0, now_wall=NOW + 100, registers=SAME_146)
+    assert b.exhausted({"tou_enable"}, NOW + 100) == {"tou_enable"}
+    assert b.would_exceed("tou_word", NOW + 100)
+    # zapis dalej po kluczach (zgodność wstecz i w przód magazynu); diagnostyka per klucz bez zmian
+    assert b.to_list() == raw
+    assert b.counts(NOW + 100) == {"tou_enable": 30, "tou_word": 18}
+
+
+def test_from_list_without_registers_counts_per_key_as_before():
+    raw = [["tou_enable", NOW + i] for i in range(30)] + [["tou_word", NOW + 30 + i] for i in range(18)]
+    b = WriteBudget.from_list(raw, 48, 400, 86400.0, now_wall=NOW + 100)
+    assert b.exhausted({"tou_enable", "tou_word"}, NOW + 100) == set()
+
+
+def test_key_without_address_counts_per_key():
+    b = WriteBudget(per_key=3, total=100, registers=SAME_146)
+    for i in range(3):
+        b.note("mode", NOW + i)
+    b.note("tou_enable", NOW + 10)
+    assert b.exhausted({"mode", "tou_enable", "tou_word", "other"}, NOW + 20) == {"mode"}
+
+
+def test_total_still_counts_every_frame():
+    b = WriteBudget(per_key=48, total=5, registers={"a": 1, "b": 2, "c": 2})
+    for i, k in enumerate(["a", "b", "c", "x", "y"]):
+        b.note(k, NOW + i)
+    assert b.exhausted({"a", "b", "z"}, NOW + 10) == {"a", "b", "z"}
+
+
+def test_deye_profile_budget_counts_per_register():
+    b = WriteBudget.for_profile(load_builtin("deye-sg"))
+    assert (b.per_key, b.total) == (48, 400)
+    for i in range(24):
+        b.note("tou_enable", NOW + 2 * i)
+        b.note("tou_word", NOW + 2 * i + 1)
+    assert b.exhausted({"tou_enable", "tou_word", "tou.1.soc"}, NOW + 100) == {"tou_enable", "tou_word"}
+
+
+def test_deye_profile_register_map():
+    regs = load_builtin("deye-sg").nvm_budget.registers
+    assert regs["tou_enable"] == regs["tou_word"] == 146
+    assert regs["tou.1.start"] == 148 and regs["tou.6.start"] == 153
+    assert regs["tou.2.soc"] == 167
+    # pola bitowe jednego słowa programu — ten sam rejestr
+    assert regs["tou.3.grid_charge"] == regs["tou.3.sell"] == 174
+    assert "tou.7.soc" not in regs
+
+
+def test_profile_without_shared_registers_keeps_per_key_behaviour():
+    regs = load_builtin("goodwe-et").nvm_budget.registers
+    assert regs["mode"] == 47511 and regs["soc_min"] == 45356
+    assert "tou_word" not in regs                       # bez harmonogramu — brak słowa włącznika
+    assert len(set(regs.values())) == len(regs)

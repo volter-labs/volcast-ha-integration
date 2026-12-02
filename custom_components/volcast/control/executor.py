@@ -737,7 +737,7 @@ class VolcastExecutor:
         if memory.budget is not None and self._state.nvm_log:
             b = memory.budget
             memory.budget = WriteBudget.from_list(self._state.nvm_log, b.per_key, b.total, b.window_s,
-                                                  now_wall=self._now_wall())
+                                                  now_wall=self._now_wall(), registers=b.registers)
         if self._direct is not None:
             memory.unsupported |= self._direct.unsupported_seed()
             self._direct.bind_budget(memory.budget, now_wall=self._now_wall)
