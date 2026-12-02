@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Orçamento de escritas do Volcast no inversor esgotado",
-      "description": "O Volcast atingiu o limite diário de alterações às configurações do inversor, então as próximas alterações aguardam por agora. Se o inversor estava em carga ou descarga forçada, o Volcast restaura o modo normal em vez de deixá-lo ligado. Isto protege a memória do inversor; baixe o diagnóstico se voltar a acontecer."
+      "description": "O Volcast está perto do limite diário de alterações nas configurações do inversor ou o atingiu (ou o orçamento restante não cobre uma regravação completa mais a restauração), então as próximas alterações aguardam por agora. Se o inversor estava em carga ou descarga forçada, o Volcast restaura o modo normal em vez de deixá-lo ligado. Isto protege a memória do inversor; baixe o diagnóstico se voltar a acontecer."
     },
     "tou_snapshot_lost": {
       "title": "O Volcast perdeu a cópia salva do horário do seu inversor",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "O horário do inversor do Volcast precisa de atenção",
       "description": "O Volcast precisou desligar por segurança o horário (time-of-use) do inversor muitas vezes hoje e atingiu seu limite diário para isso. O horário fica como está agora. Verifique os programas horários do inversor e se outro aplicativo os altera; baixe o diagnóstico se voltar a acontecer."
+    },
+    "tou_control_stale": {
+      "title": "Programação do inversor do Volcast ilegível",
+      "description": "Há algum tempo o Volcast não consegue ler os sensores dos programas de janelas de horário do inversor, então não pode seguir o plano. Verifique o hub Modbus e os intervalos de leitura dos sensores conforme o modelo e aguarde o próximo ciclo; este aviso desaparece quando os programas voltarem a ser legíveis."
+    },
+    "tou_schedule_left_off": {
+      "title": "Programação do inversor do Volcast continua desligada",
+      "description": "A programação por janelas de horário do inversor está desligada há mais de 30 minutos após um desligamento de proteção ou uma restauração, então o inversor funciona em autoconsumo. Ela volta a ligar automaticamente após uma regravação bem-sucedida. Se continuar desligada, verifique os programas de janelas de horário do inversor e se outro aplicativo os altera."
     },
     "control_record_dropped": {
       "title": "O Volcast não conseguiu restaurar o inversor nas configurações anteriores",

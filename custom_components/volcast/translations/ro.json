@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Bugetul de scrieri Volcast către invertor s-a epuizat",
-      "description": "Volcast a atins limita zilnică de modificări ale setărilor invertorului, așa că modificările următoare așteaptă deocamdată. Dacă invertorul era în încărcare sau descărcare forțată, Volcast îl readuce la modul normal în loc să îl lase să ruleze. Aceasta protejează memoria invertorului; descarcă diagnosticarea dacă se repetă."
+      "description": "Volcast este aproape de limita zilnică de modificări ale setărilor invertorului sau a atins-o (ori bugetul rămas nu acoperă o rescriere completă plus restaurarea), așa că modificările următoare așteaptă deocamdată. Dacă invertorul era în încărcare sau descărcare forțată, Volcast îl readuce la modul normal în loc să îl lase să ruleze. Aceasta protejează memoria invertorului; descarcă diagnosticarea dacă se repetă."
     },
     "tou_snapshot_lost": {
       "title": "Volcast a pierdut copia salvată a programului invertorului tău",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "Programul invertorului Volcast necesită atenție",
       "description": "Volcast a trebuit să oprească de multe ori azi, din motive de siguranță, programul orar (time-of-use) al invertorului și a atins limita zilnică pentru aceasta. Programul rămâne așa cum este acum. Verifică programele orare ale invertorului și dacă o altă aplicație le modifică; descarcă diagnosticarea dacă se repetă."
+    },
+    "tou_control_stale": {
+      "title": "Programul invertorului Volcast nu poate fi citit",
+      "description": "De ceva timp Volcast nu poate citi senzorii programelor pe intervale orare ale invertorului, deci nu poate urma planul. Verificați hubul Modbus și intervalele de interogare ale senzorilor conform șablonului, apoi așteptați următorul ciclu; această notificare dispare când programele pot fi citite din nou."
+    },
+    "tou_schedule_left_off": {
+      "title": "Programul invertorului Volcast rămâne oprit",
+      "description": "Programul pe intervale orare al invertorului este oprit de peste 30 de minute după o oprire de protecție sau o restaurare, deci invertorul funcționează în autoconsum. Se repornește automat după o rescriere reușită. Dacă rămâne oprit, verificați programele pe intervale orare ale invertorului și dacă o altă aplicație le modifică."
     },
     "control_record_dropped": {
       "title": "Volcast nu a putut readuce invertorul la setările anterioare",

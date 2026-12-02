@@ -196,6 +196,13 @@ _DEFAULT_RESERVE = 10.0
 _FETCH_SAVE_S = 15 * 60
 # Nazwy klas decyzji z blokadą budżetu NVM (zgłoszenie w Naprawach).
 _BUDGET_NOTES = ("nvm_budget", "nvm_budget_restore_ineffective")
+# Odczyt programów okien czasowych nie działa: zgłoszenie po tylu kolejnych cyklach ORAZ tylu sekundach
+# (dłuższy z warunków), przy otwartych bramkach.
+_TOU_STALE_REASONS = frozenset({"tou_unreadable", "tou_refresh_failed"})
+_TOU_STALE_CYCLES = 3
+_TOU_STALE_S = 15 * 60.0
+# Harmonogram wyłączony z naszej przyczyny (bezpiecznik albo niedokończony powrót) dłużej niż to.
+_TOU_LEFT_OFF_S = 30 * 60.0
 # Nastawa niedostępna dłużej niż tyle jest nieobsługiwana (Naprawy, możliwości dla chmury);
 # krótsze braki (restart integracji falownika) tylko pomijamy w cyklu.
 _UNSUPPORTED_AFTER_S = 600.0
@@ -379,6 +386,11 @@ class VolcastExecutor:
         self._budget_issue_open = False
         self._snapshot_issue_open = False
         self._safety_cap_issue_open = False
+        self._tou_stale_cycles = 0                     # kolejne cykle bez odczytu programów
+        self._tou_stale_since: float | None = None     # zegar monotoniczny pierwszego z nich
+        self._tou_stale_issue_open = False
+        self._tou_off_since: float | None = None       # od kiedy harmonogram jest wyłączony z naszej przyczyny
+        self._tou_off_issue_open = False
         self._mode_issue_open = False                  # tryb bezpośredni: rejestr trybu niedostępny
         self._abandoned = False                        # zatrzymanie porzuciło resztę zapisów cyklu
         self._stop_deadline: float | None = None       # koniec budżetu zatrzymania (zegar monotoniczny)
@@ -757,6 +769,10 @@ class VolcastExecutor:
         ir.async_delete_issue(self._hass, DOMAIN, f"control_error_{self._entry.entry_id}")
         if self._direct is not None:
             self._conflict_issue_open = self._budget_issue_open = self._safety_cap_issue_open = False
+            self._tou_stale_issue_open = self._tou_off_issue_open = False
+            self._tou_stale_cycles, self._tou_stale_since, self._tou_off_since = 0, None, None
+            ir.async_delete_issue(self._hass, DOMAIN, self._tou_stale_issue_id)
+            ir.async_delete_issue(self._hass, DOMAIN, self._tou_off_issue_id)
             self._mode_issue_open = False
             ir.async_delete_issue(self._hass, DOMAIN, self._mode_issue_id)
             ir.async_delete_issue(self._hass, DOMAIN, self._safety_cap_issue_id)
@@ -1616,6 +1632,7 @@ class VolcastExecutor:
                     return
             if self._tou_restore_pending:
                 await self._tou_restore_after_failure()
+                self._check_tou_left_off(self._gates_open())
                 await self._persist_budget()
                 return
         # Próba: decyzja liczona tak, jakby wybrano tryb bezpośredni, ale zawsze bez zapisu.
@@ -1963,7 +1980,61 @@ class VolcastExecutor:
         elif self._safety_cap_issue_open and live and not capped:
             self._safety_cap_issue_open = False
             ir.async_delete_issue(self._hass, DOMAIN, self._safety_cap_issue_id)
+        self._note_tou_health(getattr(decision, "reason", None), live)
+        self._check_tou_left_off(live)
         await self._persist_budget()
+
+    def _note_tou_health(self, reason: str | None, live: bool) -> None:
+        """Brak odczytu programów przez ≥ 3 kolejne cykle i ≥ 15 min (dłuższy z warunków) przy żywym
+        sterowaniu = zgłoszenie; znika po pierwszym cyklu z odczytem albo przy zamkniętych bramkach."""
+        now = self._clock()
+        if live and reason in _TOU_STALE_REASONS:
+            if self._tou_stale_since is None:
+                self._tou_stale_since = now
+            self._tou_stale_cycles += 1
+            if (not self._tou_stale_issue_open and self._tou_stale_cycles >= _TOU_STALE_CYCLES
+                    and now - self._tou_stale_since >= _TOU_STALE_S):
+                self._tou_stale_issue_open = True
+                _LOGGER.warning("Volcast direct control: the inverter time-of-use programs cannot be read — "
+                                "the plan cannot be followed")
+                self._create_issue(self._tou_stale_issue_id, "tou_control_stale")
+            return
+        self._tou_stale_cycles, self._tou_stale_since = 0, None
+        if self._tou_stale_issue_open:
+            self._tou_stale_issue_open = False
+            ir.async_delete_issue(self._hass, DOMAIN, self._tou_stale_issue_id)
+
+    def _tou_off_by_us(self) -> bool:
+        """Harmonogram wyłączony z naszej przyczyny: wyłączenie bezpieczeństwa czeka na udane przepisanie
+        (ostatnio zapisany włącznik = 0 przy naszej własności) albo powrót do programów właściciela trwa."""
+        if self._memory is None:
+            return False
+        safety = self._state.owned and self._memory.last_written.get(EN_KEY) == 0.0
+        return bool(safety or self._tou_restore_pending)
+
+    def _check_tou_left_off(self, live: bool) -> None:
+        now = self._clock()
+        if live and self._tou_off_by_us():
+            if self._tou_off_since is None:
+                self._tou_off_since = now
+            if not self._tou_off_issue_open and now - self._tou_off_since > _TOU_LEFT_OFF_S:
+                self._tou_off_issue_open = True
+                _LOGGER.warning("Volcast direct control: the time-of-use schedule has stayed off after a "
+                                "protective switch-off or restore")
+                self._create_issue(self._tou_off_issue_id, "tou_schedule_left_off")
+            return
+        self._tou_off_since = None
+        if self._tou_off_issue_open:
+            self._tou_off_issue_open = False
+            ir.async_delete_issue(self._hass, DOMAIN, self._tou_off_issue_id)
+
+    @property
+    def _tou_stale_issue_id(self) -> str:
+        return f"tou_control_stale_{self._entry.entry_id}"
+
+    @property
+    def _tou_off_issue_id(self) -> str:
+        return f"tou_schedule_left_off_{self._entry.entry_id}"
 
     @property
     def _safety_cap_issue_id(self) -> str:

@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Budget di scritture di Volcast sull'inverter esaurito",
-      "description": "Volcast ha raggiunto il limite giornaliero di modifiche alle impostazioni dell'inverter, quindi per ora le modifiche successive restano in attesa. Se l'inverter era in carica o scarica forzata, Volcast lo riporta alla modalità normale invece di lasciarlo in funzione. Questo protegge la memoria dell'inverter; scarica la diagnostica se succede di nuovo."
+      "description": "Volcast è vicino al limite giornaliero di modifiche alle impostazioni dell'inverter o lo ha raggiunto (oppure il budget residuo non copre una riscrittura completa più il ripristino), quindi per ora le modifiche successive restano in attesa. Se l'inverter era in carica o scarica forzata, Volcast lo riporta alla modalità normale invece di lasciarlo in funzione. Questo protegge la memoria dell'inverter; scarica la diagnostica se succede di nuovo."
     },
     "tou_snapshot_lost": {
       "title": "Volcast ha perso la copia salvata della programmazione del tuo inverter",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "La programmazione dell'inverter di Volcast richiede attenzione",
       "description": "Oggi Volcast ha dovuto disattivare molte volte, per sicurezza, la programmazione oraria (time-of-use) dell'inverter e ha raggiunto il limite giornaliero per farlo. La programmazione resta com'è ora. Controlla i programmi orari dell'inverter e se un'altra app li modifica; scarica la diagnostica se succede di nuovo."
+    },
+    "tou_control_stale": {
+      "title": "Programmazione dell'inverter Volcast non leggibile",
+      "description": "Da un po' Volcast non riesce a leggere i sensori dei programmi a fasce orarie dell'inverter e quindi non può seguire il piano. Controlla l'hub Modbus e gli intervalli di scansione dei sensori come indicato nel modello, poi attendi il ciclo successivo; questo avviso scompare quando i programmi tornano leggibili."
+    },
+    "tou_schedule_left_off": {
+      "title": "Programmazione dell'inverter Volcast ancora spenta",
+      "description": "La programmazione a fasce orarie dell'inverter è spenta da oltre 30 minuti dopo uno spegnimento di protezione o un ripristino, quindi l'inverter funziona in autoconsumo. Si riaccende automaticamente dopo una riscrittura riuscita. Se resta spenta, controlla i programmi a fasce orarie dell'inverter e se un'altra app li modifica."
     },
     "control_record_dropped": {
       "title": "Volcast non è riuscito a riportare l'inverter alle impostazioni precedenti",

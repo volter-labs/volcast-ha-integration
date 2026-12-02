@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Rozpočet zápisů Volcast do střídače je vyčerpán",
-      "description": "Volcast dosáhl denního limitu změn nastavení střídače, takže další změny zatím čekají. Pokud byl střídač ve vynuceném nabíjení nebo vybíjení, Volcast ho vrátí do běžného režimu, místo aby ho nechal běžet. Tím se chrání paměť střídače; pokud se to bude opakovat, stáhněte diagnostiku."
+      "description": "Volcast je blízko denního limitu změn nastavení střídače nebo ho dosáhl (nebo zbývající rozpočet nepokryje úplné přepsání plus obnovení), takže další změny zatím čekají. Pokud byl střídač ve vynuceném nabíjení nebo vybíjení, Volcast ho vrátí do běžného režimu, místo aby ho nechal běžet. Tím se chrání paměť střídače; pokud se to bude opakovat, stáhněte diagnostiku."
     },
     "tou_snapshot_lost": {
       "title": "Volcast ztratil uloženou kopii rozvrhu vašeho střídače",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "Rozvrh střídače Volcast vyžaduje pozornost",
       "description": "Volcast dnes musel z bezpečnostních důvodů mnohokrát vypnout časový rozvrh (time-of-use) střídače a dosáhl denního limitu pro toto vypnutí. Rozvrh zůstává tak, jak je nyní. Zkontrolujte časové programy střídače a zda je nemění jiná aplikace; pokud se to bude opakovat, stáhněte diagnostiku."
+    },
+    "tou_control_stale": {
+      "title": "Plán střídače Volcast nelze přečíst",
+      "description": "Volcast už nějakou dobu nemůže číst senzory časových programů střídače, a proto nemůže plán dodržovat. Zkontrolujte hub Modbus a intervaly dotazování senzorů podle šablony a počkejte na další cyklus; toto upozornění zmizí, jakmile půjde programy znovu přečíst."
+    },
+    "tou_schedule_left_off": {
+      "title": "Plán střídače Volcast zůstává vypnutý",
+      "description": "Časový plán střídače je vypnutý už přes 30 minut po ochranném vypnutí nebo obnovení, takže střídač pracuje ve vlastní spotřebě. Po úspěšném přepsání se automaticky znovu zapne. Pokud zůstane vypnutý, zkontrolujte časové programy střídače a zda je nemění jiná aplikace."
     },
     "control_record_dropped": {
       "title": "Volcast nemohl vrátit střídač do předchozího nastavení",

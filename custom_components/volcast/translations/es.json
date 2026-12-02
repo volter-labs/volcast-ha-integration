@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Se agotó el presupuesto de escrituras de Volcast en el inversor",
-      "description": "Volcast alcanzó el límite diario de cambios de ajustes del inversor, así que los cambios posteriores esperan por ahora. Si el inversor estaba en carga o descarga forzada, Volcast lo devuelve a su modo normal en lugar de dejarlo funcionando. Esto protege la memoria del inversor; descarga el diagnóstico si vuelve a ocurrir."
+      "description": "Volcast está cerca del límite diario de cambios de ajustes del inversor o lo ha alcanzado (o el presupuesto restante no cubre una reescritura completa más la restauración), así que los cambios posteriores esperan por ahora. Si el inversor estaba en carga o descarga forzada, Volcast lo devuelve a su modo normal en lugar de dejarlo funcionando. Esto protege la memoria del inversor; descarga el diagnóstico si vuelve a ocurrir."
     },
     "tou_snapshot_lost": {
       "title": "Volcast perdió la copia guardada del horario de tu inversor",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "El horario del inversor de Volcast necesita atención",
       "description": "Volcast tuvo que desactivar por seguridad el horario (time-of-use) del inversor muchas veces hoy y alcanzó su límite diario para hacerlo. El horario se deja como está ahora. Revisa los programas horarios del inversor y si otra aplicación los cambia; descarga el diagnóstico si vuelve a ocurrir."
+    },
+    "tou_control_stale": {
+      "title": "Programación del inversor de Volcast no legible",
+      "description": "Volcast no puede leer desde hace un tiempo los sensores de los programas de franjas horarias del inversor, por lo que no puede seguir el plan. Revise el hub Modbus y los intervalos de sondeo de los sensores según la plantilla y espere al siguiente ciclo; este aviso desaparece cuando los programas vuelvan a poder leerse."
+    },
+    "tou_schedule_left_off": {
+      "title": "Programación del inversor de Volcast sigue apagada",
+      "description": "La programación por franjas horarias del inversor lleva más de 30 minutos apagada tras un apagado de protección o una restauración, por lo que el inversor funciona en autoconsumo. Se volverá a encender automáticamente tras una reescritura correcta. Si sigue apagada, revise los programas de franjas horarias del inversor y si otra aplicación los modifica."
     },
     "control_record_dropped": {
       "title": "Volcast no pudo devolver el inversor a sus ajustes anteriores",

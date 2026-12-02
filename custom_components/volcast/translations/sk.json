@@ -563,7 +563,7 @@
     },
     "nvm_budget": {
       "title": "Rozpočet zápisov Volcast do striedača je vyčerpaný",
-      "description": "Volcast dosiahol denný limit zmien nastavení striedača, takže ďalšie zmeny zatiaľ čakajú. Ak bol striedač vo vynútenom nabíjaní alebo vybíjaní, Volcast ho vráti do bežného režimu, namiesto toho aby ho nechal bežať. Tým sa chráni pamäť striedača; ak sa to bude opakovať, stiahnite diagnostiku."
+      "description": "Volcast je blízko denného limitu zmien nastavení striedača alebo ho dosiahol (alebo zostávajúci rozpočet nepokryje úplné prepísanie plus obnovenie), takže ďalšie zmeny zatiaľ čakajú. Ak bol striedač vo vynútenom nabíjaní alebo vybíjaní, Volcast ho vráti do bežného režimu, namiesto toho aby ho nechal bežať. Tým sa chráni pamäť striedača; ak sa to bude opakovať, stiahnite diagnostiku."
     },
     "tou_snapshot_lost": {
       "title": "Volcast stratil uloženú kópiu rozvrhu vášho striedača",
@@ -572,6 +572,14 @@
     "tou_safety_off_cap": {
       "title": "Rozvrh striedača Volcast vyžaduje pozornosť",
       "description": "Volcast dnes musel z bezpečnostných dôvodov mnohokrát vypnúť časový rozvrh (time-of-use) striedača a dosiahol denný limit na toto vypnutie. Rozvrh zostáva taký, aký je teraz. Skontrolujte časové programy striedača a či ich nemení iná aplikácia; ak sa to bude opakovať, stiahnite diagnostiku."
+    },
+    "tou_control_stale": {
+      "title": "Plán striedača Volcast sa nedá prečítať",
+      "description": "Volcast už nejaký čas nedokáže čítať senzory časových programov striedača, a preto nemôže plán dodržiavať. Skontrolujte hub Modbus a intervaly dopytovania senzorov podľa šablóny a počkajte na ďalší cyklus; toto upozornenie zmizne, keď sa programy znova dajú prečítať."
+    },
+    "tou_schedule_left_off": {
+      "title": "Plán striedača Volcast zostáva vypnutý",
+      "description": "Časový plán striedača je vypnutý už vyše 30 minút po ochrannom vypnutí alebo obnovení, takže striedač pracuje vo vlastnej spotrebe. Po úspešnom prepísaní sa automaticky znova zapne. Ak zostane vypnutý, skontrolujte časové programy striedača a či ich nemení iná aplikácia."
     },
     "control_record_dropped": {
       "title": "Volcast nemohol vrátiť striedač do predchádzajúceho nastavenia",

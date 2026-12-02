@@ -579,7 +579,7 @@
     },
     "nvm_budget": {
       "title": "Volcast inverter write budget used up",
-      "description": "Volcast reached the daily limit of inverter setting changes, so further changes wait for now. If the inverter was in a forced charge or discharge, Volcast returns it to its normal mode instead of leaving it running. This protects the inverter memory; download diagnostics if it happens again."
+      "description": "Volcast is close to or at the daily limit of inverter setting changes (or the remaining budget does not cover a full rewrite plus restore), so further changes wait for now. If the inverter was in a forced charge or discharge, Volcast returns it to its normal mode instead of leaving it running. This protects the inverter memory; download diagnostics if it happens again."
     },
     "tou_snapshot_lost": {
       "title": "Volcast lost the saved copy of your inverter schedule",
@@ -588,6 +588,14 @@
     "tou_safety_off_cap": {
       "title": "Volcast inverter schedule needs attention",
       "description": "Volcast had to switch the inverter's time-of-use schedule off for safety many times today and has reached its daily limit for doing so. The schedule is left as it is now. Check the inverter's time-of-use programs and whether another app changes them; download diagnostics if it happens again."
+    },
+    "tou_control_stale": {
+      "title": "Volcast inverter schedule not readable",
+      "description": "Volcast has not been able to read the inverter's time-of-use program sensors for a while, so it can't follow the plan. Check the Modbus hub and the sensor scan intervals as described in the template, then wait for the next cycle; this notice disappears once the programs can be read again."
+    },
+    "tou_schedule_left_off": {
+      "title": "Volcast inverter schedule stayed off",
+      "description": "The inverter's time-of-use schedule has been off for over 30 minutes after a protective switch-off or restore, so the inverter is in self-consumption. It switches back on automatically after a successful rewrite. If it stays off, check the inverter's time-of-use programs and whether another app changes them."
     },
     "control_record_dropped": {
       "title": "Volcast could not return the inverter to its previous settings",
