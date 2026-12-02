@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.helpers import issue_registry as ir
 
 from custom_components.volcast.const import DOMAIN
-from custom_components.volcast.control.executor import EN_KEY
+from custom_components.volcast.control import executor as executor_mod
+from custom_components.volcast.core.control.tou_cycle import TouDecision
+from custom_components.volcast.core.control.tou_writes import TouReport
 
 from .conftest import ENTITY_OPTIONS, control_of, make_entry, setup_entry, store_state
 from .inverter import async_setup_inverter
@@ -86,40 +88,87 @@ async def test_stale_not_raised_and_removed_when_gates_close(hass, network_down,
     assert _issue(hass, entry, STALE) is None
 
 
+async def _our_off_tick(ex, *, frames=("enable",), enable_written=False, notes=("tou_safety_off",)):
+    """Prawdziwy `_tou_tick` z decyzją zapisu i podstawionym pisarzem: ramki wysłane przez nas."""
+    d = TouDecision("write", "tou_safety_off", writes=[MagicMock(key="enable")], notes=tuple(notes))
+    report = TouReport(frames=list(frames), enable_written=enable_written, written=["enable"])
+    ex.test_now += 300.0
+    ex._state.tou_snapshot = {"tou_word": 0}
+    ex._state.owned = True
+    ex._tou_decision = lambda *a, **k: (d, d)
+    ex._async_unpin_tou = AsyncMock(return_value=True)
+    with patch.object(executor_mod, "async_run_tou_writes", AsyncMock(return_value=report)):
+        await ex._tou_tick(SimpleNamespace(source=object()), MagicMock(), MagicMock(soc=50.0), ex.test_now,
+                           ex._utcnow())
+
+
 async def test_left_off_after_thirty_minutes_of_our_safety_off(hass, network_down, hass_storage):
     entry, ex = await _executor(hass, hass_storage)
-    ex._state.owned = True
-    ex._memory.last_written[EN_KEY] = 0.0                     # wyłączone przez nas, czeka na przepisanie
-    await _cycle(ex, "held", dt=0)
+    await _our_off_tick(ex)                                   # naszą ramką wyłączyliśmy harmonogram
     await _cycle(ex, "held", dt=29 * 60)
     assert _issue(hass, entry, LEFT_OFF) is None
     await _cycle(ex, "held", dt=2 * 60)
     assert _issue(hass, entry, LEFT_OFF) is not None
-    ex._memory.last_written[EN_KEY] = 1.0                     # udane przepisanie włączyło harmonogram
-    await _cycle(ex, "ok")
+    await _our_off_tick(ex, frames=("enable",), enable_written=True, notes=())   # udane przepisanie: ON
     assert _issue(hass, entry, LEFT_OFF) is None
 
 
-async def test_left_off_for_unfinished_restore_and_not_when_gates_closed(hass, network_down, hass_storage):
+async def test_owner_switch_off_after_takeover_is_not_our_fault(hass, network_down, hass_storage):
     entry, ex = await _executor(hass, hass_storage)
+    ex._state.owned = True
+    ex._memory.last_written["tou_enabled"] = 0.0              # wartość właściciela jako punkt odniesienia
+    ex._memory.last_written["enable"] = 0.0
+    await _cycle(ex, "owner_kept", dt=0)
+    await _cycle(ex, "owner_kept", dt=3600)
+    assert _issue(hass, entry, LEFT_OFF) is None
+
+
+async def test_transient_off_in_a_normal_sequence_is_not_flagged(hass, network_down, hass_storage):
+    entry, ex = await _executor(hass, hass_storage)
+    await _our_off_tick(ex, frames=("enable", "tou.1.start", "enable"), enable_written=True, notes=())
+    await _cycle(ex, "ok", dt=0)
+    await _cycle(ex, "ok", dt=3600)
+    assert _issue(hass, entry, LEFT_OFF) is None
+
+
+async def test_owner_taking_the_switch_clears_our_off_marker(hass, network_down, hass_storage):
+    entry, ex = await _executor(hass, hass_storage)
+    await _our_off_tick(ex)
+    ex._tou_off_ours = False                                  # jak po przejęciu włącznika przez właściciela
+    await _cycle(ex, "held", dt=3600)
+    await _cycle(ex, "held", dt=3600)
+    assert _issue(hass, entry, LEFT_OFF) is None
+
+
+async def test_unfinished_restore_through_the_real_cycle(hass, network_down, hass_storage):
+    entry, ex = await _executor(hass, hass_storage)
+    ex._direct.trial = False
+    ex._direct.async_identity_ok = AsyncMock(return_value=True)
+    ex._state.owned = True
     ex._tou_restore_pending = True
-    ex.test_live = False
-    await _cycle(ex, "held", dt=0)
-    await _cycle(ex, "held", dt=3600)
-    assert _issue(hass, entry, LEFT_OFF) is None
-    ex.test_live = True
-    await _cycle(ex, "held", dt=0)
-    await _cycle(ex, "held", dt=31 * 60)
-    assert _issue(hass, entry, LEFT_OFF) is not None
-    ex.test_live = False
-    await _cycle(ex, "held")
+    ex._note_drift = lambda *a, **k: False
+    ex._sync_tou_written = lambda: False
+    restores = AsyncMock()
+    ex._tou_restore_after_failure = restores                  # odzyskanie nie kończy się (zostaje w toku)
+    with patch.object(executor_mod, "needs_restore", return_value=False):
+        ex.test_now += 0
+        await ex._tick_locked()
+        ex.test_now += 31 * 60
+        await ex._tick_locked()
+        assert _issue(hass, entry, LEFT_OFF) is not None      # cykl z odroczonym powrotem wraca wcześnie
+        ex._tou_restore_pending = False
+        ex.test_now += 60
+        await ex._tick_locked()
+    assert restores.await_count >= 2
     assert _issue(hass, entry, LEFT_OFF) is None
 
 
-async def test_owner_switch_off_is_not_our_fault(hass, network_down, hass_storage):
+async def test_issues_removed_on_unload(hass, network_down, hass_storage):
     entry, ex = await _executor(hass, hass_storage)
-    ex._state.owned = False
-    ex._memory.last_written[EN_KEY] = 0.0
-    await _cycle(ex, "held", dt=0)
-    await _cycle(ex, "held", dt=3600)
-    assert _issue(hass, entry, LEFT_OFF) is None
+    await _our_off_tick(ex)
+    for _ in range(4):
+        await _cycle(ex, "tou_unreadable", dt=600)
+    assert _issue(hass, entry, STALE) is not None and _issue(hass, entry, LEFT_OFF) is not None
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _issue(hass, entry, STALE) is None and _issue(hass, entry, LEFT_OFF) is None

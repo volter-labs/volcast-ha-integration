@@ -389,6 +389,7 @@ class VolcastExecutor:
         self._tou_stale_cycles = 0                     # kolejne cykle bez odczytu programów
         self._tou_stale_since: float | None = None     # zegar monotoniczny pierwszego z nich
         self._tou_stale_issue_open = False
+        self._tou_off_ours = False                     # NASZA ramka wyłączyła harmonogram, jeszcze nie włączony
         self._tou_off_since: float | None = None       # od kiedy harmonogram jest wyłączony z naszej przyczyny
         self._tou_off_issue_open = False
         self._mode_issue_open = False                  # tryb bezpośredni: rejestr trybu niedostępny
@@ -771,6 +772,7 @@ class VolcastExecutor:
             self._conflict_issue_open = self._budget_issue_open = self._safety_cap_issue_open = False
             self._tou_stale_issue_open = self._tou_off_issue_open = False
             self._tou_stale_cycles, self._tou_stale_since, self._tou_off_since = 0, None, None
+            self._tou_off_ours = False
             ir.async_delete_issue(self._hass, DOMAIN, self._tou_stale_issue_id)
             ir.async_delete_issue(self._hass, DOMAIN, self._tou_off_issue_id)
             self._mode_issue_open = False
@@ -1918,6 +1920,8 @@ class VolcastExecutor:
                 _LOGGER.info("Volcast control: %s was %s (our last value), now %s", key,
                              memory.last_written.get(key), value)
                 memory.last_written[key] = value          # wartość właściciela = punkt odniesienia
+                if key == EN_KEY:
+                    self._tou_off_ours = False            # włącznik jest teraz właściciela
                 self._drift_values.pop(key, None)
                 self._owner_held[key] = planned
                 self._pause_for_foreign(key, None, value)
@@ -2005,12 +2009,10 @@ class VolcastExecutor:
             ir.async_delete_issue(self._hass, DOMAIN, self._tou_stale_issue_id)
 
     def _tou_off_by_us(self) -> bool:
-        """Harmonogram wyłączony z naszej przyczyny: wyłączenie bezpieczeństwa czeka na udane przepisanie
-        (ostatnio zapisany włącznik = 0 przy naszej własności) albo powrót do programów właściciela trwa."""
-        if self._memory is None:
-            return False
-        safety = self._state.owned and self._memory.last_written.get(EN_KEY) == 0.0
-        return bool(safety or self._tou_restore_pending)
+        """Harmonogram wyłączony z naszej przyczyny: nasza ramka OFF (wyłączenie bezpieczeństwa) czeka na udane
+        przepisanie albo powrót do programów właściciela trwa. Wartość włącznika w pamięci zapisów nie dowodzi
+        niczego — po przejęciu niesie wartość właściciela."""
+        return bool((self._tou_off_ours and self._state.owned) or self._tou_restore_pending)
 
     def _check_tou_left_off(self, live: bool) -> None:
         now = self._clock()
@@ -2142,6 +2144,10 @@ class VolcastExecutor:
             end = self._clock()                     # po końcu sekwencji — odczyt z jej trakcie jest nieświeży
             self._end_direct_writes()
             commit_tou(d, report, self._memory, end, now_wall=None)   # ramki liczy `on_send` pisarza
+            if "tou_safety_off" in d.notes and report.frames:
+                self._tou_off_ours = True          # nasza ramka wyłączyła harmonogram (do udanego ON)
+            elif report.enable_written:
+                self._tou_off_ours = False
             for key in report.ambiguous:
                 # Nieznany wynik zapisu pola: bez odniesienia (ani rozjazdu, ani powrotu warunkowego — powrót
                 # bezwarunkowy), dopóki następny zapis albo powrót tego pola go nie ustali. Trwała kopia też.
@@ -2248,6 +2254,7 @@ class VolcastExecutor:
         done = report is not None and self._tou_restore_complete(report)
         if done:
             self._tou_restore_pending = False
+            self._tou_off_ours = False
         if record_decision:
             self._finish(CycleDecision(RESTORE if done else ERROR,
                                        "tou_owner_programs" if done else "restore_failed"))
@@ -3014,6 +3021,7 @@ class VolcastExecutor:
 
     async def _release_ownership(self) -> None:
         self._state.owned = False
+        self._tou_off_ours = False
         self._state.last_mode = None
         self._state.snapshot = {}
         self._state.owner = {}
