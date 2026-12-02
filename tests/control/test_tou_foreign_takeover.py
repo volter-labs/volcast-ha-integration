@@ -420,3 +420,31 @@ async def test_owner_sell_bit_taken_over_turns_the_schedule_off(rig):
         assert r.words()[0] & 1 == 0 and r.writes_to(146) == n         # nie włączamy z powrotem
     finally:
         await r.h.close()
+
+
+@pytest.mark.asyncio
+async def test_budget_reserve_uses_the_real_restore_cost_of_the_owner_snapshot(rig):
+    """Rezerwa budżetu na powrót liczona z migawki właściciela, nie z górnej granicy: słowo flag programu 1
+    (rejestr 172, bity ładowania i sprzedaży) o jedną ramkę od limitu. Górna granica liczy tam 2 ramki powrotu
+    (oba bity), prawdziwy powrót do migawki — najwyżej 1, a sekwencja (sama moc ładowania) — 0: przepisanie idzie."""
+    from custom_components.volcast.core.slot import parse_schedule
+    r = await rig()
+    try:
+        await _owned(r)
+        ex = r.h.ex
+        budget = ex._memory.budget
+        now = ex._now_wall()
+        regs = budget.registers
+        on_172 = sum(n for k, n in budget.counts(now).items() if regs.get(k, k) == 172)
+        for _ in range(budget.per_key - 1 - on_172):
+            budget.note("tou.1.sell", now)
+        raw2 = _stronger_charge_plan()
+        await ex.async_on_plan(raw2, parse_schedule(raw2))
+        n = _frames(r)
+        await r.h.cycle(4000.0)
+        d = ex.last_decision
+        assert "nvm_budget_reserve" not in d.notes and d.status == "write", (d.status, d.reason, d.notes)
+        assert _frames(r) > n and r.words()[0] & 1 == 1               # przepisane, harmonogram ON
+        assert budget.fits({172: 1}, ex._now_wall()) == set()         # powrót do migawki wciąż się mieści
+    finally:
+        await r.h.close()

@@ -2017,7 +2017,7 @@ class VolcastExecutor:
                              now_mono=now_mono,
                              tz=self._tz(), tele=tele, limits=Limits(rated_power_w=float(self._rated_power() or 0.0)),
                              reading=rd.source, gates=gates, memory=self._memory,
-                             owner_word=snap["tou_word"] if snap else None)
+                             owner_word=snap["tou_word"] if snap else None, snapshot=snap)
         self._forget_changed(d.flat)
         d = self._tou_without_owner_held(d, rd.source, gates, now_mono)
         return d, self._gate_write(d)
