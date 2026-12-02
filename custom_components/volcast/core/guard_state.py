@@ -281,18 +281,44 @@ class WriteBudget:
         wysyłka zapisu po ciszy: żaden zapis nie został odmówiony)."""
         return bool(self._full((key,), now_wall))
 
-    def _full(self, keys: Iterable[str], now_wall: float) -> set[str]:
+    def fits(self, frames: Mapping[Any, int], now_wall: float) -> set:
+        """Czy budżet mieści JESZCZE wszystkie `frames` naraz (klucz zapisu albo adres rejestru → liczba
+        ramek; klucze jednego rejestru sumują się). Wynik: klucze `frames` (z ramkami > 0), których rejestr
+        przekroczyłby `per_key` — albo wszystkie, gdy suma przekroczyłaby `total`. Niepusty wynik = odmowa
+        zapisu (flaga `hit`, jak `exhausted`); `exhausted(keys)` to `fits` po jednej ramce na klucz."""
+        for k, n in frames.items():
+            if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                raise ValueError(f"liczba ramek {k!r} musi być nieujemną liczbą całkowitą")
+        wanted = {k: n for k, n in frames.items() if n}
+        per = self._per_register(now_wall)
+        need: dict[Any, int] = {}
+        for k, n in wanted.items():
+            r = self._register(k)
+            need[r] = need.get(r, 0) + n
+        if len(self._entries) + sum(wanted.values()) > self.total:
+            out = set(wanted)
+        else:
+            out = {k for k in wanted if per.get(self._register(k), 0) + need[self._register(k)] > self.per_key}
+        if out:
+            self.hit = True
+        return out
+
+    def _per_register(self, now_wall: float) -> dict[Any, int]:
         self._normalize(now_wall)
         per: dict[Any, int] = {}
         for k, _ in self._entries:
             r = self._register(k)
             per[r] = per.get(r, 0) + 1
+        return per
+
+    def _full(self, keys: Iterable[str], now_wall: float) -> set[str]:
+        per = self._per_register(now_wall)
         full = len(self._entries) >= self.total
         return {k for k in keys if full or per.get(self._register(k), 0) >= self.per_key}
 
     def _register(self, key: str) -> Any:
         """Licznik `per_key` klucza: rejestr z mapy profilu (adres to liczba, klucz to tekst — bez
-        kolizji), klucz bez adresu — on sam."""
+        kolizji), klucz bez adresu — on sam; adres rejestru (spoza mapy) to on sam."""
         return self.registers.get(key, key)
 
     def note(self, key: str, now_wall: float) -> None:

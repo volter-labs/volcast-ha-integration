@@ -19,6 +19,7 @@ ostatnio zapisaliśmy (odniesienie); inna wartość to zmiana właściciela — 
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 
@@ -214,7 +215,6 @@ def tou_restore_writes(profile, snapshot: Mapping[str, Any] | None, reading, *, 
     końcu (`tou_word`: jego bit włącznika i jego dni, dokładnie). Bez migawki: programy bazowe
     (samokonsumpcja) i włącznik OFF."""
     en = profile.raw["write"]["tou_enable"]
-    ebit = 1 << en["enable_bit"]
     word = _word(reading, en["addr"])
     if word is None or reading.programs is None:
         raise ValueError("powrót TOU wymaga odczytu programów i włącznika")
@@ -224,14 +224,40 @@ def tou_restore_writes(profile, snapshot: Mapping[str, Any] | None, reading, *, 
     else:
         target = baseline_programs(profile, soc_reserve, rated_power_w)
         owner_word = None
-    diff = program_diff(target, reading.programs)
+    return _restore_sequence(profile, target, owner_word, reading.programs, word, reading.image)
+
+
+def _restore_sequence(profile, target: tuple[TouProgram, ...], owner_word: int | None,
+                      programs: tuple[TouProgram, ...], word: int, image) -> list[RegisterWrite]:
+    en = profile.raw["write"]["tou_enable"]
+    diff = program_diff(target, programs)
     out: list[RegisterWrite] = []
     after = word
-    if diff or (owner_word is None and word & ebit):
+    if diff or (owner_word is None and word & (1 << en["enable_bit"])):
         off = encode_tou_enable(False, word, profile)
         out.append(off)
         after = off.value
-    out.extend(encode_writes(Params(tou=target), profile, keys=diff, current=reading.image))
+    out.extend(encode_writes(Params(tou=target), profile, keys=diff, current=image))
     if owner_word is not None and owner_word != after:
         out.append(RegisterWrite(TOU_WORD, en["addr"], owner_word))
     return out
+
+
+def tou_restore_cost(profile, snapshot: Mapping[str, Any] | None, programs: tuple[TouProgram, ...], word: int,
+                     image) -> Counter[str]:
+    """Ramki powrotu do programów właściciela ze stanu `programs` / słowo włącznika `word` (np. zaraz po
+    naszej sekwencji): klucz zapisu → liczba ramek, z tej samej ścieżki kodowania co `tou_restore_writes`
+    (każdy bit słowa flag to osobna ramka). Rejestr wynika z mapy budżetu (`WriteBudget.fits`).
+
+    Bez migawki — GÓRNA GRANICA, nie programy bazowe: OFF + każde pole każdego programu + surowe słowo.
+    Powrót bez migawki (programy bazowe, bez słowa) i z migawką, której wołający nie zna, piszą najwyżej
+    tyle; parametry programów bazowych (rezerwa, moc znamionowa) zna dopiero wykonawca w chwili powrotu."""
+    if snapshot is None:
+        en = profile.raw["write"]["tou_enable"]
+        writes = [encode_tou_enable(False, word, profile),
+                  *encode_writes(Params(tou=programs), profile, current=image),
+                  RegisterWrite(TOU_WORD, en["addr"], word)]
+    else:
+        writes = _restore_sequence(profile, _snapshot_programs(profile, snapshot), int(snapshot["tou_word"]),
+                                   programs, word, image)
+    return Counter(w.key for w in writes)
