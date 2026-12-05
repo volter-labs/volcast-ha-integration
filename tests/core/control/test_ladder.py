@@ -455,20 +455,35 @@ def test_owner_change_series_in_the_trial_stop_only_at_the_third(series, stopped
     else:
         assert (lad.state.rung, lad.state.state, lad.state.stop_reason) == (3, RUNNING, None)
         assert lad.state.next_at == T0 + timedelta(hours=24)           # zmiana nie przesuwa końca próby
-        assert lad.state.last_change_at == T0 + timedelta(hours=1, minutes=10 * (series - 1))
+        assert lad.state.series_started_at == T0 + timedelta(hours=1, minutes=10 * (series - 1))
 
 
 def test_owner_changes_close_together_are_one_series():
     lad = in_trial()
     assert _changes(lad, [timedelta(hours=1), timedelta(hours=1, minutes=5)]) == [False, False]
     assert (lad.state.change_series, lad.state.foreign_writes, lad.state.state) == (1, 2, RUNNING)
-    # Seria liczy się od POPRZEDNIEJ zmiany: zmiany co 5 min to wciąż jedna seria.
-    _changes(lad, [timedelta(hours=1, minutes=5 * i) for i in range(2, 12)])
-    assert (lad.state.change_series, lad.state.foreign_writes, lad.state.state) == (1, 12, RUNNING)
-    assert lad.owner_change(T0 + timedelta(hours=1, minutes=64, seconds=59)) is False
-    assert lad.state.change_series == 1                                # 9 min 59 s — ta sama seria
-    lad.owner_change(T0 + timedelta(hours=1, minutes=74, seconds=59))  # 10 min — druga seria
-    assert lad.state.change_series == 2 and lad.state.state == RUNNING
+    assert lad.state.series_started_at == T0 + timedelta(hours=1)      # okno serii liczy się od jej początku
+
+
+def test_series_window_is_anchored_at_the_series_start():
+    lad = in_trial()
+    s0 = T0 + timedelta(hours=1)
+    lad.owner_change(s0)
+    lad.owner_change(s0 + timedelta(minutes=9, seconds=59))            # w oknie pierwszej serii
+    assert (lad.state.change_series, lad.state.series_started_at) == (1, s0)
+    lad.owner_change(s0 + timedelta(minutes=10))                       # dokładnie 10 min od początku = nowa seria
+    assert (lad.state.change_series, lad.state.series_started_at) == (2, s0 + timedelta(minutes=10))
+    assert lad.state.state == RUNNING
+
+
+def test_controller_writing_every_5_minutes_stops_the_trial_within_30_minutes():
+    lad = in_trial()
+    got = _changes(lad, [timedelta(hours=1, minutes=5 * i) for i in range(7)])    # 0, 5, …, 30 min
+    # Serie zaczynają się w 0, 10 i 20 min — stop przy trzeciej (20 min), dalsze zmiany bez skutku.
+    assert got == [False, False, False, False, True, False, False]
+    assert (lad.state.state, lad.state.stop_reason, lad.state.since) == (
+        STOPPED, "foreign_write", T0 + timedelta(hours=1, minutes=20))
+    assert (lad.state.change_series, lad.state.foreign_writes) == (3, 5)
 
 
 def test_owner_change_payload_keeps_the_contract_shape():
@@ -524,7 +539,7 @@ def test_retry_after_a_series_stop_counts_series_from_zero():
     t = T0 + timedelta(hours=4)
     lad.retry(t)
     assert (lad.state.rung, lad.state.state) == (3, RUNNING)
-    assert (lad.state.change_series, lad.state.last_change_at, lad.state.foreign_writes) == (0, None, 0)
+    assert (lad.state.change_series, lad.state.series_started_at, lad.state.foreign_writes) == (0, None, 0)
     assert _changes(lad, [timedelta(hours=4, minutes=1), timedelta(hours=5)]) == [False, False]
     assert (lad.state.change_series, lad.state.state) == (2, RUNNING)
 
@@ -537,7 +552,7 @@ def test_record_round_trip_keeps_the_change_series():
     _changes(lad, [timedelta(hours=1), timedelta(hours=2)])
     rec = lad.to_record()
     json.dumps(rec)
-    assert rec["v"] == 1 and rec["change_series"] == 2 and rec["last_change_at"] == "2026-09-23T10:00:00Z"
+    assert rec["v"] == 1 and rec["change_series"] == 2 and rec["series_started_at"] == "2026-09-23T10:00:00Z"
     back = Ladder.from_record(rec, P)
     assert back is not None and back.state == lad.state
     assert back.owner_change(T0 + timedelta(hours=3)) is True          # trzecia seria po restarcie = stop
@@ -546,10 +561,10 @@ def test_record_round_trip_keeps_the_change_series():
 def test_record_without_the_change_fields_loads_with_defaults():
     lad = in_trial()
     rec = lad.to_record()
-    for name in ("change_series", "last_change_at"):
+    for name in ("change_series", "series_started_at"):
         rec.pop(name, None)
     back = Ladder.from_record(rec, P)
-    assert back is not None and (back.state.change_series, back.state.last_change_at) == (0, None)
+    assert back is not None and (back.state.change_series, back.state.series_started_at) == (0, None)
     assert back.state.next_at == T0 + timedelta(hours=24)
 
 
@@ -557,11 +572,11 @@ def test_record_without_the_change_fields_loads_with_defaults():
                                           (2.0, None), (None, "2026-09-23T10:00:00")])
 def test_record_with_bad_change_fields_loads_with_defaults(series, last):
     rec = in_trial().to_record()
-    rec["change_series"], rec["last_change_at"] = series, last
+    rec["change_series"], rec["series_started_at"] = series, last
     back = Ladder.from_record(rec, P)
     assert back is not None and back.state.state == RUNNING
     assert back.state.change_series == 0
-    assert back.state.last_change_at == (T0 + timedelta(hours=2) if last == "2026-09-23T10:00:00Z" else None)
+    assert back.state.series_started_at == (T0 + timedelta(hours=2) if last == "2026-09-23T10:00:00Z" else None)
 
 
 def test_record_keeps_its_version_and_unknown_fields_do_not_reject_it():

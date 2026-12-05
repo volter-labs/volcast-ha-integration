@@ -58,7 +58,8 @@ MAX_DETAIL = 120
 MAX_DEVIATION_PCT = 30.0
 READ_TIMEOUT = timedelta(minutes=10)          # szczebel 2 bez spójnego odczytu → `read_failed`
 # Zmiana właściciela w próbie (szczebel 3) = nowa baza; stop dopiero przy tej liczbie serii zmian. Seria to
-# zmiany oddalone od POPRZEDNIEJ zmiany o mniej niż `CHANGE_SERIES_GAP`.
+# okno `CHANGE_SERIES_GAP` od jej POCZĄTKU (nie od poprzedniej zmiany): sterownik zapisujący co kilka minut
+# otwiera nową serię co 10 min i zostaje zatrzymany w ok. 20 min, a nie trwa jako jedna seria bez końca.
 CHANGE_SERIES_STOP = 3
 CHANGE_SERIES_GAP = timedelta(minutes=10)
 RECORD_VERSION = 1
@@ -98,7 +99,7 @@ class LadderState:
     hours_done: float = 0.0
     trial_started: datetime | None = None     # próba ruszyła (licznik szczebla 3 w bloku)
     change_series: int = 0                    # serie zmian właściciela w tej próbie (tylko rekord, nie blok)
-    last_change_at: datetime | None = None    # ostatnia zmiana właściciela w tej próbie
+    series_started_at: datetime | None = None # początek bieżącej serii zmian w tej próbie
     target_w: int | None = None               # okno ruszyło (blok `window`)
     measured_w: int | None = None
     deviation_pct: float | None = None
@@ -167,7 +168,7 @@ class Ladder:
         s.stop_reason = s.stop_detail = None
         if rung == RUNG_TRIAL and state == RUNNING:
             s.trial_started, s.would_write, s.foreign_writes, s.hours_done = now, 0, 0, 0.0
-            s.change_series, s.last_change_at = 0, None
+            s.change_series, s.series_started_at = 0, None
             s.next_at = now + timedelta(hours=self.params.trial_hours)
         if rung == RUNG_WINDOW:
             s.samples = []
@@ -232,7 +233,7 @@ class Ladder:
         """Zmiana ustawień falownika przez właściciela; True = drabina zatrzymana.
 
         W próbie (szczebel 3) zmiana to nowa baza porównań, nie stop: liczymy ją w `foreign_writes`
-        i w seriach (nowa seria, gdy od poprzedniej zmiany minęło ≥ `CHANGE_SERIES_GAP`); stop
+        i w seriach (nowa seria, gdy od początku bieżącej serii minęło ≥ `CHANGE_SERIES_GAP`); stop
         `foreign_write` dopiero przy `CHANGE_SERIES_STOP` seriach. Na szczeblach 4–5 porównujemy
         z naszym zapisem, więc zmiana nadal stopuje od razu. Poza szczeblem w toku — bez skutku."""
         s = self.state
@@ -242,9 +243,9 @@ class Ladder:
             self.foreign_write(now)
             return True
         s.foreign_writes += 1
-        if s.last_change_at is None or now - s.last_change_at >= CHANGE_SERIES_GAP:
+        if s.series_started_at is None or now - s.series_started_at >= CHANGE_SERIES_GAP:
             s.change_series += 1
-        s.last_change_at = now
+            s.series_started_at = now
         if s.change_series >= CHANGE_SERIES_STOP:
             self._stop(FOREIGN_WRITE, now)
             return True
@@ -392,7 +393,7 @@ class Ladder:
                 "would_write": s.would_write, "foreign_writes": s.foreign_writes, "hours_done": s.hours_done,
                 "trial_started": iso(s.trial_started) if s.trial_started else None,
                 "change_series": s.change_series,
-                "last_change_at": iso(s.last_change_at) if s.last_change_at else None,
+                "series_started_at": iso(s.series_started_at) if s.series_started_at else None,
                 "target_w": s.target_w, "measured_w": s.measured_w, "deviation_pct": s.deviation_pct,
                 "migrated": self.migrated, "profile_hash": self.profile_hash}
 
@@ -427,7 +428,7 @@ class Ladder:
         s.trial_started = _parse_iso(raw.get("trial_started"))
         # Pola serii zmian są opcjonalne (rekord sprzed nich albo zły kształt = brak), nie odrzucają rekordu.
         s.change_series = _count(raw.get("change_series"))
-        s.last_change_at = _parse_iso(raw.get("last_change_at"))
+        s.series_started_at = _parse_iso(raw.get("series_started_at"))
         target = raw.get("target_w")
         s.target_w = target if isinstance(target, int) and not isinstance(target, bool) and target > 0 else None
         measured = raw.get("measured_w")
