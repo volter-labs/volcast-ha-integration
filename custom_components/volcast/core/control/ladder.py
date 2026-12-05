@@ -2,7 +2,8 @@
 
 Szczeble (kontrakt sterowania, blok `driver.control.verification`):
 1 identyfikacja urządzenia, 2 odczyt, 3 próba bez zapisu (`trial_hours`; licznik „co bym zapisał”,
-zmiana właściciela = nowa baza, stop przy 3. serii zmian; obcy sterownik = stop od razu), 4 zapis kontrolny (ponowny zapis bieżącej wartości + odczyt zwrotny), 5 okno próbne
+zmiana właściciela = nowa baza, stop przy 3. serii zmian; obcy sterownik = stop od razu), 4 zapis kontrolny
+(ponowny zapis bieżącej wartości + odczyt zwrotny), 5 okno próbne
 (wymuszone ładowanie `window_power_w` przez `window_minutes`; średnia moc odchylona ≤ 30 % i SoC nie spada
 → `verified`). Profil roboczy startuje od 1, profil i wpis zweryfikowane — od zapisu kontrolnego (4).
 Profil bez okna próbnego (`window=False`, model okien czasowych) kończy na zapisie kontrolnym.
@@ -229,8 +230,8 @@ class Ladder:
             self.state.foreign_writes += 1
             self._stop(FOREIGN_WRITE, now)
 
-    def owner_change(self, now: datetime) -> bool:
-        """Zmiana ustawień falownika przez właściciela; True = drabina zatrzymana.
+    def owner_change(self, now: datetime) -> None:
+        """Zmiana ustawień falownika przez właściciela.
 
         W próbie (szczebel 3) zmiana to nowa baza porównań, nie stop: liczymy ją w `foreign_writes`
         i w seriach (nowa seria, gdy od początku bieżącej serii minęło ≥ `CHANGE_SERIES_GAP`); stop
@@ -238,18 +239,16 @@ class Ladder:
         z naszym zapisem, więc zmiana nadal stopuje od razu. Poza szczeblem w toku — bez skutku."""
         s = self.state
         if s.state != RUNNING or s.rung < RUNG_TRIAL:
-            return False
+            return
         if s.rung > RUNG_TRIAL:
             self.foreign_write(now)
-            return True
+            return
         s.foreign_writes += 1
         if s.series_started_at is None or now - s.series_started_at >= CHANGE_SERIES_GAP:
             s.change_series += 1
             s.series_started_at = now
         if s.change_series >= CHANGE_SERIES_STOP:
             self._stop(FOREIGN_WRITE, now)
-            return True
-        return False
 
     def consent(self, given: bool, now: datetime) -> None:
         self.consent_given = bool(given)

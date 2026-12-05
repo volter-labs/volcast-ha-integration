@@ -14,6 +14,7 @@ from custom_components.volcast.core.control.ladder import (
 
 T0 = datetime(2026, 9, 23, 8, 0, tzinfo=timezone.utc)
 P = LadderParams(trial_hours=24, window_minutes=15, window_power_w=500)
+P1 = LadderParams(trial_hours=1, window_minutes=15, window_power_w=500)   # domyślna próba (1 h)
 KEY = "3f9a1c0e7b2d4a6f3f9a1c0e7b2d4a6f"
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "control_block.json"
 
@@ -439,7 +440,12 @@ def test_malformed_record_is_rejected(bad):
 
 
 def _changes(lad: Ladder, at: list[timedelta]) -> list[bool]:
-    return [lad.owner_change(T0 + dt) for dt in at]
+    """Zmiany w podanych chwilach; dla każdej: czy drabina stoi po niej."""
+    out = []
+    for dt in at:
+        lad.owner_change(T0 + dt)
+        out.append(lad.state.state == STOPPED)
+    return out
 
 
 @pytest.mark.parametrize("series, stopped", [(1, False), (2, False), (3, True)])
@@ -480,7 +486,7 @@ def test_controller_writing_every_5_minutes_stops_the_trial_within_30_minutes():
     lad = in_trial()
     got = _changes(lad, [timedelta(hours=1, minutes=5 * i) for i in range(7)])    # 0, 5, …, 30 min
     # Serie zaczynają się w 0, 10 i 20 min — stop przy trzeciej (20 min), dalsze zmiany bez skutku.
-    assert got == [False, False, False, False, True, False, False]
+    assert got == [False, False, False, False, True, True, True]
     assert (lad.state.state, lad.state.stop_reason, lad.state.since) == (
         STOPPED, "foreign_write", T0 + timedelta(hours=1, minutes=20))
     assert (lad.state.change_series, lad.state.foreign_writes) == (3, 5)
@@ -501,27 +507,30 @@ def test_owner_change_on_a_writing_rung_stops_at_once(rung):
         lad.write_result(True, t)
         lad.window_open(t)
     assert (lad.state.rung, lad.state.state) == (rung, RUNNING)
-    assert lad.owner_change(t + timedelta(minutes=1)) is True
+    lad.owner_change(t + timedelta(minutes=1))
+    assert lad.state.state == STOPPED
     assert (lad.state.rung, lad.state.state, lad.state.stop_reason) == (rung, STOPPED, "foreign_write")
 
 
 def test_owner_change_outside_a_running_rung_is_ignored():
     idle = Ladder(1, P, device_key=KEY)
-    assert idle.owner_change(T0) is False and idle.state.state == IDLE
+    idle.owner_change(T0)
+    assert idle.state.state == IDLE
     reading = started(1)                                               # szczebel 1 w toku — przed próbą
-    assert reading.owner_change(T0) is False and reading.state.state == RUNNING
+    reading.owner_change(T0)
+    assert reading.state.state == RUNNING
     waiting = started(1)
     end = to_trial_end(waiting, consent=False)
-    assert waiting.owner_change(end + timedelta(hours=1)) is False
+    waiting.owner_change(end + timedelta(hours=1))
     assert (waiting.state.rung, waiting.state.state, waiting.state.foreign_writes) == (4, WAITING, 0)
     window_wait = started(1)
     t = to_trial_end(window_wait)
     window_wait.write_result(True, t)
-    assert window_wait.owner_change(t + timedelta(minutes=1)) is False
+    window_wait.owner_change(t + timedelta(minutes=1))
     assert (window_wait.state.rung, window_wait.state.state) == (5, WAITING)
     stopped = in_trial()
     stopped.conflict(T0 + timedelta(hours=1))
-    assert stopped.owner_change(T0 + timedelta(hours=2)) is False
+    stopped.owner_change(T0 + timedelta(hours=2))
     assert (stopped.state.stop_reason, stopped.state.foreign_writes) == ("controller_conflict", 0)
 
 
@@ -555,7 +564,8 @@ def test_record_round_trip_keeps_the_change_series():
     assert rec["v"] == 1 and rec["change_series"] == 2 and rec["series_started_at"] == "2026-09-23T10:00:00Z"
     back = Ladder.from_record(rec, P)
     assert back is not None and back.state == lad.state
-    assert back.owner_change(T0 + timedelta(hours=3)) is True          # trzecia seria po restarcie = stop
+    back.owner_change(T0 + timedelta(hours=3))
+    assert back.state.state == STOPPED          # trzecia seria po restarcie = stop
 
 
 def test_record_without_the_change_fields_loads_with_defaults():
@@ -596,8 +606,7 @@ def _old_trial_record(**over) -> dict:
 
 @pytest.mark.parametrize("consent, state", [(False, WAITING), (True, RUNNING)])
 def test_record_with_a_longer_trial_is_shortened_to_the_current_trial_hours(consent, state):
-    p1 = LadderParams(trial_hours=1, window_minutes=15, window_power_w=500)
-    back = Ladder.from_record(_old_trial_record(), p1)
+    back = Ladder.from_record(_old_trial_record(), P1)
     assert back is not None and back.state.next_at == T0 + timedelta(hours=1)
     back.consent(consent, T0 + timedelta(minutes=30))
     back.tick(T0 + timedelta(minutes=59))
@@ -607,8 +616,7 @@ def test_record_with_a_longer_trial_is_shortened_to_the_current_trial_hours(cons
 
 
 def test_long_running_trial_moves_on_at_the_first_tick_after_load():
-    p1 = LadderParams(trial_hours=1, window_minutes=15, window_power_w=500)
-    back = Ladder.from_record(_old_trial_record(), p1)
+    back = Ladder.from_record(_old_trial_record(), P1)
     back.tick(T0 + timedelta(hours=5))                                 # próba trwa już 5 h
     assert (back.state.rung, back.state.state) == (4, WAITING)
 
@@ -627,10 +635,9 @@ def test_trial_record_without_an_end_gets_one_from_its_start():
 
 
 def test_shortening_applies_only_to_a_running_trial():
-    p1 = LadderParams(trial_hours=1, window_minutes=15, window_power_w=500)
     lad = started(1)
     t = to_trial_end(lad, consent=False)                               # rung 4 waiting, trial_started zostaje
-    back = Ladder.from_record(lad.to_record(), p1)
+    back = Ladder.from_record(lad.to_record(), P1)
     assert (back.state.rung, back.state.state, back.state.next_at) == (4, WAITING, None)
     assert back.state.since == t
 

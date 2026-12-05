@@ -202,7 +202,7 @@ class VerificationRunner:
             lad.profile_hash = current
         else:
             lad.profile_changed(current, now)
-            self._last_would = self._seen = None
+            self._reset_baseline()
         return True
 
     def payload(self) -> dict | None:
@@ -274,7 +274,7 @@ class VerificationRunner:
         before = self._mark()
         window = lad.window_running
         lad.park(self._utcnow(), self._start)
-        self._last_would = self._seen = None
+        self._reset_baseline()
         if window:
             await self._ex.async_verification_restore()
         await self._after(before)
@@ -285,7 +285,7 @@ class VerificationRunner:
         if lad is not None and not lad.verified and not self._parked():
             before = self._mark()
             lad.park(self._utcnow(), self._start)
-            self._last_would = self._seen = None
+            self._reset_baseline()
             await self._after(before)
         await self.async_step()
 
@@ -294,10 +294,13 @@ class VerificationRunner:
     async def async_abort(self) -> None:
         await self._event(lambda lad, now: lad.abort(now))
 
-    async def async_retry(self) -> None:
-        # Nowa próba zaczyna od świeżej bazy: pierwszy poprawny odczyt po ponowieniu to punkt odniesienia
-        # (inaczej wartości sprzed stopu wyglądałyby na kolejny obcy zapis).
+    def _reset_baseline(self) -> None:
+        """Świeża baza porównań próby: pierwszy poprawny odczyt po resecie to punkt odniesienia."""
         self._last_would = self._seen = self._seen_write_end = None
+
+    async def async_retry(self) -> None:
+        # Nowa próba zaczyna od świeżej bazy (inaczej wartości sprzed stopu wyglądałyby na kolejną zmianę).
+        self._reset_baseline()
         await self._event(lambda lad, now: lad.retry(now))
 
     async def async_conflict(self) -> None:
@@ -318,11 +321,11 @@ class VerificationRunner:
         except Exception as err:  # noqa: BLE001 — obserwator nie może wywrócić pętli zdarzeń HA
             _LOGGER.warning("Volcast verification: settings change check failed (%s)", type(err).__name__)
             return
-        # Jak w trybie bezpośrednim: `owner_change` na szczeblu 3 liczy serie (nowa baza, bez stopu), a na
-        # szczeblach 4–5 sam przechodzi w `foreign_write` (stop od razu — tam porównujemy z naszym zapisem).
+        # `owner_change` na szczeblu 3 liczy serie (bez stopu), a na szczeblach 4–5 stopuje od razu
+        # (tam porównujemy z naszym zapisem).
         await self._event(lambda lad, now: lad.owner_change(now))
 
-    async def _event(self, apply: Callable[[Ladder, Any], object]) -> None:
+    async def _event(self, apply: Callable[[Ladder, Any], None]) -> None:
         if self.ladder is None or self._stopped or self._parked():
             return
         before = self._mark()
@@ -361,7 +364,7 @@ class VerificationRunner:
         before = self._mark()
         if lad.device_key != key:
             lad.device_changed(key, now)
-            self._last_would = self._seen = None
+            self._reset_baseline()
         self._bind_profile(lad, now)
         lad.consent(self._can_write(), now)
         lad.tick(now)
@@ -443,7 +446,8 @@ class VerificationRunner:
             # Odczyt sprzed końca naszego zapisu (krok tuż po cyklu z zapisem): ani porównanie, ani nowa baza —
             # inaczej następny odczyt z naszą wartością wyglądałby na obcy zapis (jak `_reading_fresh` wykonawcy).
             return
-        seen = {k: v for k, v in rd.readings.items() if k in self._write_keys()}
+        keys = self._write_keys()
+        seen = {k: v for k, v in rd.readings.items() if k in keys}
         if self._seen is not None and write_end == self._seen_write_end \
                 and any(k in seen and seen[k] != v for k, v in self._seen.items()):
             # Zmiana właściciela: liczona w seriach (stop dopiero przy trzeciej serii), a nowy odczyt ZAWSZE

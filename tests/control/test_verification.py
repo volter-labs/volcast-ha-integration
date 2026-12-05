@@ -13,7 +13,7 @@ from custom_components.volcast.control.device_io import DirectIO, EntityIO, Read
 from custom_components.volcast.control.verification import VerificationRunner, default_params, window_schedule
 from custom_components.volcast.core.control.cycle import BLOCKED, DRY_RUN, WRITE, CycleDecision
 from custom_components.volcast.core.control.ladder import (
-    IDLE, RUNNING, STOPPED, VERIFIED, WAITING, Ladder, LadderParams, device_key, iso)
+    IDLE, RUNNING, STOPPED, VERIFIED, WAITING, Ladder, LadderParams, device_key)
 from tests.control.test_executor_direct import (  # noqa: F401 — `issues` to fixture
     DEYE_V, GW_DRAFT, GW_NOW, GW_V, MODE, POWER, SALT, TOU_RAW, Harness, _deye, gw_raw_word, gw_target,
     issues, regs)
@@ -610,11 +610,13 @@ async def test_runner_mid_trial_update_writes_after_the_direct_link_starts(
     r = None
     try:
         now = h.utc()
-        rec = {"v": 1, "device_key": device_key(SALT, h.io.identity()), "start": 1, "rung": 3, "state": RUNNING,
-               "since": iso(now - timedelta(hours=2)), "next_at": iso(now + timedelta(hours=22)),
-               "stop_reason": None, "would_write": 2, "foreign_writes": 0, "hours_done": 2.0,
-               "trial_started": iso(now - timedelta(hours=2)), "target_w": None, "measured_w": None,
-               "deviation_pct": None, "migrated": False, "profile_hash": None}
+        # Drabina b20 (próba 24 h) w trakcie próby od 2 h — rekord przez `to_record`, nie ręcznie.
+        old = Ladder(1, LadderParams(24, 15, 500), device_key=device_key(SALT, h.io.identity()))
+        started_at = now - timedelta(hours=2)
+        old.tick(started_at)
+        old.identify_ok(started_at)
+        old.read_ok(started_at)
+        rec = old.to_record()
         assert await h.ex.async_save_verification(rec)
         await h.ex.async_stop()
         await h.conn.async_stop()
