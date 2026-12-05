@@ -45,7 +45,7 @@ STOP_REASONS = (FOREIGN_WRITE, READBACK_MISMATCH, WINDOW_DEVIATION, CONTROLLER_C
                 IDENTIFY_CHANGED, USER_ABORT, CONSENT_REVOKED)
 # Zredagowane opisy stopu dla człowieka (EN, ≤ 120 znaków) — bez nazw encji, adresów i seriali.
 STOP_DETAILS = {
-    FOREIGN_WRITE: "An inverter setting was changed outside Volcast during the test.",
+    FOREIGN_WRITE: "Inverter settings kept changing outside Volcast during the test — another controller may be active.",
     READBACK_MISMATCH: "The inverter did not keep the value written in the control test.",
     WINDOW_DEVIATION: "The test charge did not reach the expected power or the battery level did not rise.",
     CONTROLLER_CONFLICT: "Another controller is managing the inverter.",

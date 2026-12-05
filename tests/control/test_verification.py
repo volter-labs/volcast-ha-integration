@@ -526,6 +526,11 @@ def test_default_params_skip_the_window_for_time_window_profiles():
     assert ver_mod.default_params(DEYE_V).window is False
 
 
+def test_default_params_without_verification_block_use_a_one_hour_trial():
+    profile = SimpleNamespace(control_model="none", raw={})
+    assert ver_mod.default_params(profile).trial_hours == 1
+
+
 @pytest.mark.asyncio
 async def test_device_io_identity_needs_a_device(make_hass):
     io = EntityIO(make_hass(), GW_V, "goodwe", {"mode": "select.m"}, None, mode_unique_id="uid-1")

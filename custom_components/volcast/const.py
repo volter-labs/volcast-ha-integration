@@ -91,7 +91,7 @@ LOADS_EXECUTOR_INTERVAL_S = 60
 LOADS_MIN_WRITE_INTERVAL_S = 60
 LOADS_READBACK_S = 20
 # Drabina weryfikacji urządzenia (`core/control/ladder.py`); profil może nadpisać blokiem `verification`.
-VERIFY_TRIAL_HOURS = 24
+VERIFY_TRIAL_HOURS = 1
 VERIFY_WINDOW_MIN = 15
 VERIFY_WINDOW_POWER_W = 500
 # Okno próbne rusza tylko poniżej tego SoC — wymuszone ładowanie musi mieć miejsce w baterii.
