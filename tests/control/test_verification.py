@@ -10,7 +10,7 @@ import pytest
 from custom_components.volcast.const import ISSUE_VERIFICATION_STOPPED
 from custom_components.volcast.control import verification as ver_mod
 from custom_components.volcast.control.device_io import DirectIO, EntityIO, Reading
-from custom_components.volcast.control.verification import VerificationRunner, window_schedule
+from custom_components.volcast.control.verification import VerificationRunner, default_params, window_schedule
 from custom_components.volcast.core.control.cycle import BLOCKED, DRY_RUN, WRITE, CycleDecision
 from custom_components.volcast.core.control.ladder import (
     IDLE, RUNNING, STOPPED, VERIFIED, WAITING, Ladder, LadderParams, device_key)
@@ -319,8 +319,12 @@ async def test_runner_full_draft_run_to_verified(monkeypatch):
 async def test_runner_stop_restores_once_raises_an_issue_and_requests_telemetry(monkeypatch):
     env = Env(monkeypatch)
     await env.runner.async_start()
-    await env.runner.async_on_state_event(foreign_event())
-    assert env.state == (3, STOPPED) and env.runner.ladder.state.stop_reason == "foreign_write"
+    for i in range(3):                                # trzy serie zmian właściciela (co 10 min) — dopiero stop
+        if i:
+            env.clock.advance(minutes=10)
+        await env.runner.async_on_state_event(foreign_event())
+        assert env.state == ((3, STOPPED) if i == 2 else (3, RUNNING))
+    assert env.runner.ladder.state.stop_reason == "foreign_write"
     for _ in range(3):
         await env.step(minutes=1)
     await env.runner.async_on_state_event(foreign_event())
@@ -338,7 +342,36 @@ async def test_runner_ignores_own_and_actorless_entity_changes(monkeypatch):
     await env.runner.async_on_state_event(foreign_event(ctx_id="ours"))
     await env.runner.async_on_state_event(foreign_event(user=None))
     await env.runner.async_on_state_event(foreign_event(old="eco", new="eco"))
-    assert env.state == (3, RUNNING)
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 0
+
+
+@pytest.mark.asyncio
+async def test_runner_entity_owner_change_in_the_trial_is_a_new_baseline(monkeypatch):
+    """Tryb encji jak bezpośredni: zmiana właściciela w próbie liczy się, ale próba trwa i kończy się
+    zapisem kontrolnym; dwie zmiany w jednej serii (< 10 min) to jedna seria."""
+    env = Env(monkeypatch)
+    await env.runner.async_start()
+    await env.runner.async_on_state_event(foreign_event())
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 1
+    env.clock.advance(minutes=5)
+    await env.runner.async_on_state_event(foreign_event(old="eco", new="general"))
+    s = env.runner.ladder.state
+    assert env.state == (3, RUNNING) and (s.foreign_writes, s.change_series) == (2, 1)
+    assert env.ex.restores == 0 and env.created == [] and env.urgent == []
+    await env.step(hours=24)
+    assert env.ex.control_writes == [1] and env.state == (5, RUNNING)
+
+
+@pytest.mark.asyncio
+async def test_runner_entity_change_during_the_window_stops_at_once(monkeypatch):
+    """Szczeble 4–5 porównują z naszym zapisem: zmiana właściciela w oknie nadal stopuje od razu."""
+    env = Env(monkeypatch)
+    await env.runner.async_start()
+    await env.step(hours=24)
+    assert env.state == (5, RUNNING)
+    await env.runner.async_on_state_event(foreign_event())
+    assert env.state == (5, STOPPED) and env.runner.ladder.state.stop_reason == "foreign_write"
+    assert env.ex.restores == 1 and len(env.created) == 1
 
 
 @pytest.mark.asyncio
@@ -451,19 +484,29 @@ async def test_runner_direct_draft_identifies_and_reads_before_the_trial(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_runner_direct_register_change_in_the_trial_is_a_foreign_write(monkeypatch):
+async def test_runner_direct_register_change_in_the_trial_is_a_new_baseline(monkeypatch):
     io = FakeIO(kind="direct", identity="direct|goodwe-et|fp")
     io.conn = SimpleNamespace(conflict=False)
     env = Env(monkeypatch, FakeExecutor(io))
     await env.runner.async_start()
     await env.step(minutes=1)
-    env.ex.last_write_end = 5.0                       # nasz zapis (np. hamulec) — bez stopu
+    env.ex.last_write_end = 5.0                       # nasz zapis (np. hamulec) — nie liczy się
     io.readings["mode"] = "eco"
     await env.step(minutes=1)
-    assert env.state == (3, RUNNING)
-    io.readings["mode"] = "general"
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 0
+    io.readings["mode"] = "general"                   # zmiana właściciela: nowa baza, bez stopu
     await env.step(minutes=1)
-    assert env.state == (3, STOPPED)
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 1
+    for _ in range(3):                                # nowa wartość stała — już nie jest zmianą
+        await env.step(minutes=1)
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 1
+    io.readings["mode"] = "eco"                       # druga seria (≥ 10 min od początku pierwszej)
+    await env.step(minutes=10)
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 2
+    io.readings["mode"] = "general"                   # trzecia seria — stop
+    await env.step(minutes=10)
+    assert env.state == (3, STOPPED) and env.runner.ladder.state.stop_reason == "foreign_write"
+    assert env.runner.ladder.state.foreign_writes == 3 and env.ex.restores == 1 and len(env.created) == 1
 
 
 @pytest.mark.asyncio
@@ -481,6 +524,11 @@ def test_start_rung_follows_the_profile_status():
 def test_default_params_skip_the_window_for_time_window_profiles():
     assert ver_mod.default_params(GW_V).window is True
     assert ver_mod.default_params(DEYE_V).window is False
+
+
+def test_default_params_without_verification_block_use_a_one_hour_trial():
+    profile = SimpleNamespace(control_model="none", raw={})
+    assert ver_mod.default_params(profile).trial_hours == 1
 
 
 @pytest.mark.asyncio
@@ -518,6 +566,78 @@ async def test_runner_verified_profile_without_consent_waits_at_the_control_writ
     await env.runner.async_start()
     assert env.state == (4, WAITING) and env.ex.control_writes == []
     assert shape_errors(env.runner.payload()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["entities", "direct"])
+async def test_runner_control_write_waits_for_the_device_link_without_a_stop(monkeypatch, kind):
+    # Start po aktualizacji: łącze (tryb bezpośredni) albo encje falownika (tryb encji) jeszcze nie gotowe —
+    # szczebel 4 czeka w toku bez próby zapisu i bez stopu `read_failed`; zapis idzie w kroku po gotowości.
+    io = FakeIO(kind=kind, identity=f"{kind}|goodwe-et|goodwe|uid")
+    io.conn = SimpleNamespace(conflict=False, poll_s=10.0)
+    if kind == "direct":
+        io.identity_ok = False
+    else:
+        io.raw_mode = "unavailable"
+    env = Env(monkeypatch, FakeExecutor(io), start=4)
+    await env.runner.async_start()
+    assert env.state == (4, RUNNING) and env.ex.control_writes == []
+    assert env.runner.ladder.state.stop_reason is None and env.created == []
+    io.identity_ok, io.raw_mode = True, "general"
+    await env.step(seconds=30)
+    assert env.ex.control_writes == [1] and env.state == (5, RUNNING) and env.created == []
+
+
+@pytest.mark.asyncio
+async def test_runner_control_write_after_the_link_still_stops_on_a_failed_read_back(monkeypatch):
+    # Regresja: zapis wykonany przy gotowym łączu i nieudany odczyt zwrotny nadal stopuje od razu.
+    io = FakeIO(kind="direct", identity="direct|goodwe-et|goodwe|uid")
+    io.conn = SimpleNamespace(conflict=False, poll_s=10.0)
+    ex = FakeExecutor(io)
+    ex.control_result = None
+    env = Env(monkeypatch, ex, start=4)
+    await env.runner.async_start()
+    assert env.ex.control_writes == [1] and env.state == (4, STOPPED)
+    assert env.runner.ladder.state.stop_reason == "read_failed"
+
+
+@pytest.mark.asyncio
+async def test_runner_mid_trial_update_writes_after_the_direct_link_starts(
+        make_hass, goodwe_udp_sim, goodwe_bank, issues):
+    # Kolejność jak w runtime: runner startuje PRZED łączem bezpośrednim (start łącza to zadanie w tle).
+    # Rekord próby 24 h sprzed aktualizacji, próba trwa 2 h, zgoda zapisana → szczebel 4 od razu po starcie.
+    h = await Harness(make_hass, GW_V, gw_target(goodwe_udp_sim)).start(consent=True)
+    r = None
+    try:
+        now = h.utc()
+        # Drabina b20 (próba 24 h) w trakcie próby od 2 h — rekord przez `to_record`, nie ręcznie.
+        old = Ladder(1, LadderParams(24, 15, 500), device_key=device_key(SALT, h.io.identity()))
+        started_at = now - timedelta(hours=2)
+        old.tick(started_at)
+        old.identify_ok(started_at)
+        old.read_ok(started_at)
+        rec = old.to_record()
+        assert await h.ex.async_save_verification(rec)
+        await h.ex.async_stop()
+        await h.conn.async_stop()
+        h._compose()
+        await h.ex.async_start()
+        h.entry.async_create_background_task = lambda hass, coro, name: coro.close()
+        r = VerificationRunner(h.hass, h.entry, h.ex, params=default_params(GW_V), start_rung=1, salt=SALT)
+        await r.async_start()
+        s = r.ladder.state
+        assert (s.rung, s.state, s.stop_reason) == (4, RUNNING, None)
+        assert goodwe_bank.writes == [] and ISSUE_VERIFICATION_STOPPED not in [i for i, _, _ in issues.created]
+        await h.conn.async_start()                   # łącze wstaje, pierwszy cykl wykonawcy potwierdza tożsamość
+        await h.conn.async_poll()
+        await h.ex.async_tick()
+        await r.async_step()                         # krok po cyklu (`SIGNAL_CONTROL_UPDATED`)
+        s = r.ladder.state
+        assert regs(goodwe_bank) == [MODE] and s.stop_reason is None and (s.rung, s.state) == (5, RUNNING)
+    finally:
+        if r is not None:
+            await r.async_stop()
+        await h.close()
 
 
 @pytest.mark.asyncio
@@ -863,18 +983,25 @@ def test_mode_setpoint_readability_still_needs_the_mode(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key, value", [("tou.2.soc", 80.0), ("tou.4.grid_charge", 1.0), ("tou_enabled", 0.0)])
-async def test_runner_time_window_tou_change_in_the_trial_is_a_foreign_write(monkeypatch, key, value):
+async def test_runner_time_window_tou_change_in_the_trial_is_a_new_baseline(monkeypatch, key, value):
     io, env = _deye_env(monkeypatch)
     await env.runner.async_start()
     await env.step(minutes=1)
     assert env.state == (3, RUNNING)
-    env.ex.last_write_end = 5.0                                 # nasz zapis między odczytami — bez stopu
+    env.ex.last_write_end = 5.0                                 # nasz zapis między odczytami — nie liczy się
     io.readings[key] = value
     await env.step(minutes=1)
-    assert env.state == (3, RUNNING)
-    io.readings[key] = _tou_block()[key]                        # zmiana bez naszego zapisu
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 0
+    io.readings[key] = _tou_block()[key]                        # zmiana bez naszego zapisu: nowa baza
     await env.step(minutes=1)
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 1
+    await env.step(minutes=1)                                   # ta sama wartość — bez kolejnej zmiany
+    assert env.runner.ladder.state.foreign_writes == 1
+    for v in (value, _tou_block()[key]):                        # druga i trzecia seria — stop
+        io.readings[key] = v
+        await env.step(minutes=10)
     assert env.state == (3, STOPPED) and env.runner.ladder.state.stop_reason == "foreign_write"
+    assert env.runner.ladder.state.foreign_writes == 3
 
 
 @pytest.mark.asyncio
@@ -920,11 +1047,11 @@ async def test_runner_own_write_seen_one_poll_late_is_not_a_foreign_write(monkey
     io.source = SimpleNamespace(at_mono=6.0)                    # pierwszy odczyt po zapisie: nasza wartość
     io.readings[key] = ours
     await env.step(minutes=1)
-    assert env.state == (3, RUNNING)
-    io.source = SimpleNamespace(at_mono=7.0)                    # potem obca zmiana bez naszego zapisu
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 0
+    io.source = SimpleNamespace(at_mono=7.0)                    # potem zmiana właściciela bez naszego zapisu
     io.readings[key] = foreign
     await env.step(minutes=1)
-    assert env.state == (3, STOPPED) and env.runner.ladder.state.stop_reason == "foreign_write"
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 1
 
 
 @pytest.mark.asyncio
@@ -932,7 +1059,8 @@ async def test_trial_restore_of_the_owner_programs_is_not_a_foreign_write(monkey
                                                                          deye_bank, issues):
     """Falownik z naszymi programami, drabina od nowa (zmiana profilu): bramka planu zamknięta w próbie →
     wykonawca przywraca programy właściciela. Krok po tym cyklu widzi odczyt sprzed powrotu, następny —
-    po nim; żaden nie jest obcym zapisem. Dopiero zmiana rejestru TOU z zewnątrz stopuje próbę."""
+    po nim; żaden nie jest zmianą. Dopiero zmiana rejestru TOU z zewnątrz liczy się jako zmiana właściciela
+    (nowa baza, próba trwa)."""
     created = []
     monkeypatch.setattr(ver_mod.ir, "async_create_issue", lambda hass, domain, issue_id, **kw: created.append(kw))
     monkeypatch.setattr(ver_mod.ir, "async_delete_issue", lambda hass, domain, issue_id: None)
@@ -958,10 +1086,93 @@ async def test_trial_restore_of_the_owner_programs_is_not_a_foreign_write(monkey
         await h.cycle()                                         # odczyt po powrocie: programy właściciela
         await runner.async_step()
         assert (lad.state.rung, lad.state.state) == (3, RUNNING) and created == []
+        assert lad.state.foreign_writes == 0
         soc2 = DEYE_V.raw["write"]["tou_program"]["soc"]["addr"] + 1
-        deye_bank.write(soc2, [deye_bank.read(soc2, 1)[0] + 7])  # obcy zapis programu 2
+        deye_bank.write(soc2, [deye_bank.read(soc2, 1)[0] + 7])  # zmiana programu 2 przez właściciela
         await h.cycle()
         await runner.async_step()
-        assert (lad.state.rung, lad.state.state) == (3, STOPPED) and lad.state.stop_reason == "foreign_write"
+        assert (lad.state.rung, lad.state.state) == (3, RUNNING) and lad.state.foreign_writes == 1
+        assert created == []
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_tou_change_in_the_trial_then_the_control_write_uses_the_new_value(
+        monkeypatch, make_hass, rtu_tcp_sim, deye_bank, issues):
+    """Symulator Deye: właściciel zmienia SoC programu 1 w trakcie próby → próba trwa (nowa baza). Po upływie
+    próby, przy zgodzie, zapis kontrolny przepisuje NOWĄ wartość i odczyt zwrotny jest równy; drabina kończy
+    się tak, jak każe profil (okna czasowe: bez okna próbnego → zweryfikowane)."""
+    created = []
+    monkeypatch.setattr(ver_mod.ir, "async_create_issue", lambda hass, domain, issue_id, **kw: created.append(kw))
+    monkeypatch.setattr(ver_mod.ir, "async_delete_issue", lambda hass, domain, issue_id: None)
+    monkeypatch.setattr(ver_mod, "async_dispatcher_send", lambda hass, sig: None)
+    params = ver_mod.default_params(DEYE_V)
+    now = [TOU_NOW]
+    h = await _deye(make_hass, rtu_tcp_sim).start(raw=TOU_RAW)
+    try:
+        h.ex.verification = Gate(False)                         # bramka planu zamknięta od początku: bez własności
+        await h.cycle()
+        assert not h.ex.owned and deye_bank.writes == []
+        runner = VerificationRunner(SimpleNamespace(data={}), SimpleNamespace(entry_id="e1", options={}), h.ex,
+                                    params=params, start_rung=1, salt=SALT, utcnow=lambda: now[0],
+                                    track_point=lambda hass, action, when: (lambda: None))
+        await runner.async_start()
+        lad = runner.ladder
+        assert (lad.state.rung, lad.state.state) == (3, RUNNING)
+        await h.cycle()
+        await runner.async_step()                               # baza: programy właściciela
+        soc1 = DEYE_V.raw["write"]["tou_program"]["soc"]["addr"]
+        new = deye_bank.read(soc1, 1)[0] + 9
+        deye_bank.write(soc1, [new])                            # właściciel zmienia SoC programu 1
+        now[0] += timedelta(minutes=1)
+        await h.cycle()
+        await runner.async_step()
+        assert (lad.state.rung, lad.state.state) == (3, RUNNING) and lad.state.foreign_writes == 1
+        for _ in range(3):                                      # nowa wartość stała — nie jest kolejną zmianą
+            now[0] += timedelta(minutes=1)
+            await h.cycle()
+            await runner.async_step()
+        assert (lad.state.rung, lad.state.state) == (3, RUNNING) and lad.state.foreign_writes == 1
+        deye_bank.writes.clear()
+        now[0] += timedelta(hours=params.trial_hours)
+        await h.cycle()
+        await runner.async_step()                               # koniec próby → zapis kontrolny (zgoda jest)
+        assert regs(deye_bank) == [soc1] and deye_bank.read(soc1, 1)[0] == new
+        expected = (5, WAITING) if params.window else (4, VERIFIED)
+        assert (lad.state.rung, lad.state.state) == expected and created == []
+    finally:
+        await h.close()
+
+
+# ── ponowienie próby: pierwszy odczyt po nim to nowa baza ─────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["mode_setpoint", "time_window"])
+async def test_runner_retry_after_a_foreign_write_starts_from_a_fresh_baseline(monkeypatch, model):
+    if model == "time_window":
+        io, env = _deye_env(monkeypatch)
+        key, new = "tou.2.soc", 80.0
+    else:
+        io = FakeIO(kind="direct", identity="direct|goodwe-et|fp")
+        io.conn = SimpleNamespace(conflict=False)
+        env = Env(monkeypatch, FakeExecutor(io))
+        key, new = "mode", "eco"
+    await env.runner.async_start()
+    await env.step(minutes=1)                                   # baza: stare wartości
+    assert env.state == (3, RUNNING)
+    io.readings[key] = new                                      # właściciel zmienił rejestr...
+    io.conn.conflict = True                                     # ...i stop z konfliktu (baza zostaje sprzed stopu)
+    await env.step(minutes=1)
+    assert env.state == (3, STOPPED) and env.runner.ladder.state.stop_reason == "foreign_write"
+    io.conn.conflict = False
+    await env.runner.async_retry()
+    for _ in range(3):                                          # stabilna NOWA wartość nie jest obcym zapisem
+        await env.step(minutes=1)
+        assert env.state == (3, RUNNING)
+    assert env.runner.ladder.state.foreign_writes == 0
+    old = _tou_block()[key] if model == "time_window" else "general"
+    io.readings[key] = old                                      # zmiana PO ponowieniu nadal jest wykrywana
+    await env.step(minutes=1)
+    assert env.state == (3, RUNNING) and env.runner.ladder.state.foreign_writes == 1

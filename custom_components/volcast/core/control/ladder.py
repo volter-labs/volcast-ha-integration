@@ -2,7 +2,8 @@
 
 Szczeble (kontrakt sterowania, blok `driver.control.verification`):
 1 identyfikacja urządzenia, 2 odczyt, 3 próba bez zapisu (`trial_hours`; licznik „co bym zapisał”,
-obcy zapis = stop), 4 zapis kontrolny (ponowny zapis bieżącej wartości + odczyt zwrotny), 5 okno próbne
+zmiana właściciela = nowa baza, stop przy 3. serii zmian; obcy sterownik = stop od razu), 4 zapis kontrolny
+(ponowny zapis bieżącej wartości + odczyt zwrotny), 5 okno próbne
 (wymuszone ładowanie `window_power_w` przez `window_minutes`; średnia moc odchylona ≤ 30 % i SoC nie spada
 → `verified`). Profil roboczy startuje od 1, profil i wpis zweryfikowane — od zapisu kontrolnego (4).
 Profil bez okna próbnego (`window=False`, model okien czasowych) kończy na zapisie kontrolnym.
@@ -45,7 +46,7 @@ STOP_REASONS = (FOREIGN_WRITE, READBACK_MISMATCH, WINDOW_DEVIATION, CONTROLLER_C
                 IDENTIFY_CHANGED, USER_ABORT, CONSENT_REVOKED)
 # Zredagowane opisy stopu dla człowieka (EN, ≤ 120 znaków) — bez nazw encji, adresów i seriali.
 STOP_DETAILS = {
-    FOREIGN_WRITE: "An inverter setting was changed outside Volcast during the test.",
+    FOREIGN_WRITE: "Inverter settings kept changing outside Volcast during the test — another controller may be active.",
     READBACK_MISMATCH: "The inverter did not keep the value written in the control test.",
     WINDOW_DEVIATION: "The test charge did not reach the expected power or the battery level did not rise.",
     CONTROLLER_CONFLICT: "Another controller is managing the inverter.",
@@ -57,6 +58,11 @@ STOP_DETAILS = {
 MAX_DETAIL = 120
 MAX_DEVIATION_PCT = 30.0
 READ_TIMEOUT = timedelta(minutes=10)          # szczebel 2 bez spójnego odczytu → `read_failed`
+# Zmiana właściciela w próbie (szczebel 3) = nowa baza; stop dopiero przy tej liczbie serii zmian. Seria to
+# okno `CHANGE_SERIES_GAP` od jej POCZĄTKU (nie od poprzedniej zmiany): sterownik zapisujący co kilka minut
+# otwiera nową serię co 10 min i zostaje zatrzymany w ok. 20 min, a nie trwa jako jedna seria bez końca.
+CHANGE_SERIES_STOP = 3
+CHANGE_SERIES_GAP = timedelta(minutes=10)
 RECORD_VERSION = 1
 _KEY_LEN = 32
 _HEX = frozenset("0123456789abcdef")
@@ -93,6 +99,8 @@ class LadderState:
     foreign_writes: int = 0
     hours_done: float = 0.0
     trial_started: datetime | None = None     # próba ruszyła (licznik szczebla 3 w bloku)
+    change_series: int = 0                    # serie zmian właściciela w tej próbie (tylko rekord, nie blok)
+    series_started_at: datetime | None = None # początek bieżącej serii zmian w tej próbie
     target_w: int | None = None               # okno ruszyło (blok `window`)
     measured_w: int | None = None
     deviation_pct: float | None = None
@@ -161,6 +169,7 @@ class Ladder:
         s.stop_reason = s.stop_detail = None
         if rung == RUNG_TRIAL and state == RUNNING:
             s.trial_started, s.would_write, s.foreign_writes, s.hours_done = now, 0, 0, 0.0
+            s.change_series, s.series_started_at = 0, None
             s.next_at = now + timedelta(hours=self.params.trial_hours)
         if rung == RUNG_WINDOW:
             s.samples = []
@@ -219,6 +228,26 @@ class Ladder:
         albo na okno nie zbiera dowodów — właściciel może zmieniać swój falownik bez napraw."""
         if self.state.state == RUNNING and self.state.rung >= RUNG_TRIAL:
             self.state.foreign_writes += 1
+            self._stop(FOREIGN_WRITE, now)
+
+    def owner_change(self, now: datetime) -> None:
+        """Zmiana ustawień falownika przez właściciela.
+
+        W próbie (szczebel 3) zmiana to nowa baza porównań, nie stop: liczymy ją w `foreign_writes`
+        i w seriach (nowa seria, gdy od początku bieżącej serii minęło ≥ `CHANGE_SERIES_GAP`); stop
+        `foreign_write` dopiero przy `CHANGE_SERIES_STOP` seriach. Na szczeblach 4–5 porównujemy
+        z naszym zapisem, więc zmiana nadal stopuje od razu. Poza szczeblem w toku — bez skutku."""
+        s = self.state
+        if s.state != RUNNING or s.rung < RUNG_TRIAL:
+            return
+        if s.rung > RUNG_TRIAL:
+            self.foreign_write(now)
+            return
+        s.foreign_writes += 1
+        if s.series_started_at is None or now - s.series_started_at >= CHANGE_SERIES_GAP:
+            s.change_series += 1
+            s.series_started_at = now
+        if s.change_series >= CHANGE_SERIES_STOP:
             self._stop(FOREIGN_WRITE, now)
 
     def consent(self, given: bool, now: datetime) -> None:
@@ -362,6 +391,8 @@ class Ladder:
                 "next_at": iso(s.next_at) if s.next_at else None, "stop_reason": s.stop_reason,
                 "would_write": s.would_write, "foreign_writes": s.foreign_writes, "hours_done": s.hours_done,
                 "trial_started": iso(s.trial_started) if s.trial_started else None,
+                "change_series": s.change_series,
+                "series_started_at": iso(s.series_started_at) if s.series_started_at else None,
                 "target_w": s.target_w, "measured_w": s.measured_w, "deviation_pct": s.deviation_pct,
                 "migrated": self.migrated, "profile_hash": self.profile_hash}
 
@@ -394,6 +425,9 @@ class Ladder:
         hours = raw.get("hours_done")
         s.hours_done = float(hours) if _finite(hours) and hours >= 0 else 0.0
         s.trial_started = _parse_iso(raw.get("trial_started"))
+        # Pola serii zmian są opcjonalne (rekord sprzed nich albo zły kształt = brak), nie odrzucają rekordu.
+        s.change_series = _count(raw.get("change_series"))
+        s.series_started_at = _parse_iso(raw.get("series_started_at"))
         target = raw.get("target_w")
         s.target_w = target if isinstance(target, int) and not isinstance(target, bool) and target > 0 else None
         measured = raw.get("measured_w")
@@ -402,6 +436,12 @@ class Ladder:
         s.deviation_pct = float(dev) if _finite(dev) else None
         if rung == RUNG_WINDOW and state == RUNNING:
             s.rung, s.state, s.next_at = RUNG_CONTROL_WRITE, WAITING, None   # okno przerwane — od zapisu kontrolnego
+        if s.state == RUNNING and rung == RUNG_TRIAL and s.trial_started is not None:
+            # Koniec próby nie później niż `trial_started + trial_hours` bieżących parametrów: rekord z dłuższą
+            # próbą (np. 24 h) jest skracany, a próba trwająca już dłużej przechodzi dalej przy najbliższym
+            # `tick`. Brak `next_at` przy znanym początku też liczymy od początku próby (zamiast odrzucać).
+            cap = s.trial_started + timedelta(hours=params.trial_hours)
+            s.next_at = cap if s.next_at is None else min(s.next_at, cap)
         if s.state == RUNNING and rung == RUNG_TRIAL and s.next_at is None:
             return None                                  # próba bez końca nie ruszy dalej
         return lad
