@@ -322,7 +322,7 @@ class VerificationRunner:
         # szczeblach 4–5 sam przechodzi w `foreign_write` (stop od razu — tam porównujemy z naszym zapisem).
         await self._event(lambda lad, now: lad.owner_change(now))
 
-    async def _event(self, apply: Callable[[Ladder, Any], None]) -> None:
+    async def _event(self, apply: Callable[[Ladder, Any], object]) -> None:
         if self.ladder is None or self._stopped or self._parked():
             return
         before = self._mark()
@@ -374,7 +374,13 @@ class VerificationRunner:
             lad.read_ok(now)
         if lad.state.rung == RUNG_TRIAL and lad.state.state == RUNNING:
             self._observe_trial(lad, rd, now)
-        if lad.state.state == RUNNING and lad.state.rung == RUNG_CONTROL_WRITE:
+        if lad.state.state == RUNNING and lad.state.rung == RUNG_CONTROL_WRITE and self._identified(rd):
+            # Zapis kontrolny dopiero przy gotowym urządzeniu (warunek szczebla 1): w trybie bezpośrednim
+            # łącze z potwierdzoną tożsamością, w trybie encji dostępna encja trybu. Po aktualizacji runner
+            # startuje PRZED łączem (start łącza to zadanie w tle), a encje falownika bywają jeszcze
+            # `unavailable` — wynik „bez próby” (None) dałby wtedy fałszywy stop `read_failed`. Do gotowości
+            # szczebel 4 czeka w toku; zapis idzie w kroku po cyklu wykonawcy. Zapis wykonany przy gotowym
+            # urządzeniu z nieudanym odczytem zwrotnym nadal stopuje od razu.
             result = await self._ex.async_control_write()
             if self._parked() or self._stopped:
                 return                               # własny sterownik albo rozładunek w trakcie zapisu — bez stopu
@@ -440,7 +446,7 @@ class VerificationRunner:
         seen = {k: v for k, v in rd.readings.items() if k in self._write_keys()}
         if self._seen is not None and write_end == self._seen_write_end \
                 and any(k in seen and seen[k] != v for k, v in self._seen.items()):
-            # Zmiana właściciela: liczona w seriach (stop dopiero przy kolejnej serii), a nowy odczyt ZAWSZE
+            # Zmiana właściciela: liczona w seriach (stop dopiero przy trzeciej serii), a nowy odczyt ZAWSZE
             # staje się bazą — inaczej stała nowa wartość wyglądałaby na zmianę w każdym kroku.
             lad.owner_change(now)
         self._seen, self._seen_write_end = seen, write_end

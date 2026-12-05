@@ -10,10 +10,10 @@ import pytest
 from custom_components.volcast.const import ISSUE_VERIFICATION_STOPPED
 from custom_components.volcast.control import verification as ver_mod
 from custom_components.volcast.control.device_io import DirectIO, EntityIO, Reading
-from custom_components.volcast.control.verification import VerificationRunner, window_schedule
+from custom_components.volcast.control.verification import VerificationRunner, default_params, window_schedule
 from custom_components.volcast.core.control.cycle import BLOCKED, DRY_RUN, WRITE, CycleDecision
 from custom_components.volcast.core.control.ladder import (
-    IDLE, RUNNING, STOPPED, VERIFIED, WAITING, Ladder, LadderParams, device_key)
+    IDLE, RUNNING, STOPPED, VERIFIED, WAITING, Ladder, LadderParams, device_key, iso)
 from tests.control.test_executor_direct import (  # noqa: F401 — `issues` to fixture
     DEYE_V, GW_DRAFT, GW_NOW, GW_V, MODE, POWER, SALT, TOU_RAW, Harness, _deye, gw_raw_word, gw_target,
     issues, regs)
@@ -566,6 +566,76 @@ async def test_runner_verified_profile_without_consent_waits_at_the_control_writ
     await env.runner.async_start()
     assert env.state == (4, WAITING) and env.ex.control_writes == []
     assert shape_errors(env.runner.payload()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["entities", "direct"])
+async def test_runner_control_write_waits_for_the_device_link_without_a_stop(monkeypatch, kind):
+    # Start po aktualizacji: łącze (tryb bezpośredni) albo encje falownika (tryb encji) jeszcze nie gotowe —
+    # szczebel 4 czeka w toku bez próby zapisu i bez stopu `read_failed`; zapis idzie w kroku po gotowości.
+    io = FakeIO(kind=kind, identity=f"{kind}|goodwe-et|goodwe|uid")
+    io.conn = SimpleNamespace(conflict=False, poll_s=10.0)
+    if kind == "direct":
+        io.identity_ok = False
+    else:
+        io.raw_mode = "unavailable"
+    env = Env(monkeypatch, FakeExecutor(io), start=4)
+    await env.runner.async_start()
+    assert env.state == (4, RUNNING) and env.ex.control_writes == []
+    assert env.runner.ladder.state.stop_reason is None and env.created == []
+    io.identity_ok, io.raw_mode = True, "general"
+    await env.step(seconds=30)
+    assert env.ex.control_writes == [1] and env.state == (5, RUNNING) and env.created == []
+
+
+@pytest.mark.asyncio
+async def test_runner_control_write_after_the_link_still_stops_on_a_failed_read_back(monkeypatch):
+    # Regresja: zapis wykonany przy gotowym łączu i nieudany odczyt zwrotny nadal stopuje od razu.
+    io = FakeIO(kind="direct", identity="direct|goodwe-et|goodwe|uid")
+    io.conn = SimpleNamespace(conflict=False, poll_s=10.0)
+    ex = FakeExecutor(io)
+    ex.control_result = None
+    env = Env(monkeypatch, ex, start=4)
+    await env.runner.async_start()
+    assert env.ex.control_writes == [1] and env.state == (4, STOPPED)
+    assert env.runner.ladder.state.stop_reason == "read_failed"
+
+
+@pytest.mark.asyncio
+async def test_runner_mid_trial_update_writes_after_the_direct_link_starts(
+        make_hass, goodwe_udp_sim, goodwe_bank, issues):
+    # Kolejność jak w runtime: runner startuje PRZED łączem bezpośrednim (start łącza to zadanie w tle).
+    # Rekord próby 24 h sprzed aktualizacji, próba trwa 2 h, zgoda zapisana → szczebel 4 od razu po starcie.
+    h = await Harness(make_hass, GW_V, gw_target(goodwe_udp_sim)).start(consent=True)
+    r = None
+    try:
+        now = h.utc()
+        rec = {"v": 1, "device_key": device_key(SALT, h.io.identity()), "start": 1, "rung": 3, "state": RUNNING,
+               "since": iso(now - timedelta(hours=2)), "next_at": iso(now + timedelta(hours=22)),
+               "stop_reason": None, "would_write": 2, "foreign_writes": 0, "hours_done": 2.0,
+               "trial_started": iso(now - timedelta(hours=2)), "target_w": None, "measured_w": None,
+               "deviation_pct": None, "migrated": False, "profile_hash": None}
+        assert await h.ex.async_save_verification(rec)
+        await h.ex.async_stop()
+        await h.conn.async_stop()
+        h._compose()
+        await h.ex.async_start()
+        h.entry.async_create_background_task = lambda hass, coro, name: coro.close()
+        r = VerificationRunner(h.hass, h.entry, h.ex, params=default_params(GW_V), start_rung=1, salt=SALT)
+        await r.async_start()
+        s = r.ladder.state
+        assert (s.rung, s.state, s.stop_reason) == (4, RUNNING, None)
+        assert goodwe_bank.writes == [] and ISSUE_VERIFICATION_STOPPED not in [i for i, _, _ in issues.created]
+        await h.conn.async_start()                   # łącze wstaje, pierwszy cykl wykonawcy potwierdza tożsamość
+        await h.conn.async_poll()
+        await h.ex.async_tick()
+        await r.async_step()                         # krok po cyklu (`SIGNAL_CONTROL_UPDATED`)
+        s = r.ladder.state
+        assert regs(goodwe_bank) == [MODE] and s.stop_reason is None and (s.rung, s.state) == (5, RUNNING)
+    finally:
+        if r is not None:
+            await r.async_stop()
+        await h.close()
 
 
 @pytest.mark.asyncio
