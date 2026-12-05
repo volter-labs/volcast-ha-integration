@@ -965,3 +965,31 @@ async def test_trial_restore_of_the_owner_programs_is_not_a_foreign_write(monkey
         assert (lad.state.rung, lad.state.state) == (3, STOPPED) and lad.state.stop_reason == "foreign_write"
     finally:
         await h.close()
+
+
+# ── ponowienie próby: pierwszy odczyt po nim to nowa baza ─────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["mode_setpoint", "time_window"])
+async def test_runner_retry_after_a_foreign_write_starts_from_a_fresh_baseline(monkeypatch, model):
+    if model == "time_window":
+        io, env = _deye_env(monkeypatch)
+        key, new = "tou.2.soc", 80.0
+    else:
+        io = FakeIO(kind="direct", identity="direct|goodwe-et|fp")
+        io.conn = SimpleNamespace(conflict=False)
+        env = Env(monkeypatch, FakeExecutor(io))
+        key, new = "mode", "eco"
+    await env.runner.async_start()
+    await env.step(minutes=1)                                   # baza: stare wartości
+    assert env.state == (3, RUNNING)
+    io.readings[key] = new                                      # właściciel zmienił rejestr...
+    io.conn.conflict = True                                     # ...i stop z konfliktu (baza zostaje sprzed stopu)
+    await env.step(minutes=1)
+    assert env.state == (3, STOPPED) and env.runner.ladder.state.stop_reason == "foreign_write"
+    io.conn.conflict = False
+    await env.runner.async_retry()
+    for _ in range(3):                                          # stabilna NOWA wartość nie jest obcym zapisem
+        await env.step(minutes=1)
+        assert env.state == (3, RUNNING)

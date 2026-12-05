@@ -295,6 +295,9 @@ class VerificationRunner:
         await self._event(lambda lad, now: lad.abort(now))
 
     async def async_retry(self) -> None:
+        # Nowa próba zaczyna od świeżej bazy: pierwszy poprawny odczyt po ponowieniu to punkt odniesienia
+        # (inaczej wartości sprzed stopu wyglądałyby na kolejny obcy zapis).
+        self._last_would = self._seen = self._seen_write_end = None
         await self._event(lambda lad, now: lad.retry(now))
 
     async def async_conflict(self) -> None:
