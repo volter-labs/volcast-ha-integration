@@ -318,7 +318,9 @@ class VerificationRunner:
         except Exception as err:  # noqa: BLE001 — obserwator nie może wywrócić pętli zdarzeń HA
             _LOGGER.warning("Volcast verification: settings change check failed (%s)", type(err).__name__)
             return
-        await self._event(lambda lad, now: lad.foreign_write(now))
+        # Jak w trybie bezpośrednim: `owner_change` na szczeblu 3 liczy serie (nowa baza, bez stopu), a na
+        # szczeblach 4–5 sam przechodzi w `foreign_write` (stop od razu — tam porównujemy z naszym zapisem).
+        await self._event(lambda lad, now: lad.owner_change(now))
 
     async def _event(self, apply: Callable[[Ladder, Any], None]) -> None:
         if self.ladder is None or self._stopped or self._parked():
@@ -438,8 +440,9 @@ class VerificationRunner:
         seen = {k: v for k, v in rd.readings.items() if k in self._write_keys()}
         if self._seen is not None and write_end == self._seen_write_end \
                 and any(k in seen and seen[k] != v for k, v in self._seen.items()):
-            lad.foreign_write(now)
-            return
+            # Zmiana właściciela: liczona w seriach (stop dopiero przy kolejnej serii), a nowy odczyt ZAWSZE
+            # staje się bazą — inaczej stała nowa wartość wyglądałaby na zmianę w każdym kroku.
+            lad.owner_change(now)
         self._seen, self._seen_write_end = seen, write_end
 
     def _window_ok(self, rd) -> bool:
