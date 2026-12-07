@@ -180,7 +180,7 @@ from ..core.registers import RegisterWrite
 from ..core.slot import InvalidSchedule, Schedule, parse_schedule, plan_stale
 from ..core.write_sequence import ERROR as WRITE_ERROR, OK as WRITE_OK
 from .device_io import NO_READING, DeviceIO, DirectIO, EntityIO, Reading
-from .direct import HUB_MAP, START_FAILED, TOU_FRESH_CYCLE_TIMEOUT_S, TOU_FRESH_TIMEOUT_S
+from .direct import HUB_MAP, START_FAILED, TOU_REFRESH_CYCLE, TOU_REFRESH_DEFAULT, TouRefresh
 from .store import ControlState, ControlStore, conflict_ack_pairs
 
 _LOGGER = logging.getLogger(__name__)
@@ -615,7 +615,7 @@ class VolcastExecutor:
                 # Hub HA (okna czasowe): słowo programu do ponownego zapisu ze świeżego bloku programów — sam
                 # wystarcza (słowa po naszym zapisie z definicji, nowy odczyt); odczyt „po zapisie” liczony z wieku
                 # telemetrii nic tu nie dodaje.
-                rd = await (self._fresh_tou_reading(timeout_s=TOU_FRESH_CYCLE_TIMEOUT_S) if hub_tou
+                rd = await (self._fresh_tou_reading(TOU_REFRESH_CYCLE) if hub_tou
                             else self._fresh_direct_reading(rd))
                 if self._state.plan_only or self._writes_halted:
                     return None                       # zmiana w trakcie czekania na odczyt — bez zapisu
@@ -1613,7 +1613,7 @@ class VolcastExecutor:
                                            or self._withdrawn))) \
                 and self._io_ready():
             # Także w pauzie i przy kolizji: powrót nie rusza kluczy, które zmienił właściciel.
-            await self._restore(rd, tou_fresh_timeout_s=TOU_FRESH_CYCLE_TIMEOUT_S)
+            await self._restore(rd, tou_refresh=TOU_REFRESH_CYCLE)
             if not self._state.owned:
                 self._verify_restore = False
                 self._handback_pending = False
@@ -1641,7 +1641,7 @@ class VolcastExecutor:
             if taken:
                 if self._handback_pending and self._state.owned:
                     # obce sterowanie: oddanie w tym samym cyklu
-                    await self._restore(rd, tou_fresh_timeout_s=TOU_FRESH_CYCLE_TIMEOUT_S)
+                    await self._restore(rd, tou_refresh=TOU_REFRESH_CYCLE)
                     if not self._state.owned:
                         self._handback_pending = False
                     self._check_handback_left_off()
@@ -2121,11 +2121,13 @@ class VolcastExecutor:
                 and self._profile.control_model == "time_window"
                 and getattr(self._direct.conn, "hub_mode", False) is True)
 
-    async def _fresh_tou_reading(self, *, timeout_s: float = TOU_FRESH_TIMEOUT_S) -> Reading | None:
+    async def _fresh_tou_reading(self, refresh: TouRefresh = TOU_REFRESH_DEFAULT) -> Reading | None:
         """Hub HA: odczyt ze świeżym blokiem programów i włącznika (`async_read_tou_fresh`); None = brak —
-        bez decyzji o zapisie programów na tym odczycie. `timeout_s` — czekanie na odświeżenie czujników:
-        domyślnie krótkie; dłuższe (`TOU_FRESH_CYCLE_TIMEOUT_S`) podaje jawnie tylko działający cykl."""
-        fresh = await self._direct.conn.async_read_tou_fresh(timeout_s=timeout_s)
+        bez decyzji o zapisie programów na tym odczycie. `refresh` — próg wieku i czekanie odświeżenia czujników,
+        zawsze razem: domyślnie nastawy powrotu poza cyklem; `TOU_REFRESH_CYCLE` (prośba o wszystkie czujniki,
+        dłuższe czekanie) podaje jawnie tylko działający cykl."""
+        fresh = await self._direct.conn.async_read_tou_fresh(max_age_s=refresh.max_age_s,
+                                                             timeout_s=refresh.timeout_s)
         if fresh is None:
             return None
         rd = self.io.read(self._utcnow())
@@ -2155,7 +2157,7 @@ class VolcastExecutor:
             # nim przez te same bramki; migawka przy przejęciu i słowa ramek — z niego. Telemetria (`tele`)
             # zostaje z cyklu: świeży odczyt ma ją taką samą albo nowszą, a strażnik skoku SoC liczy od próbki
             # cyklu.
-            fresh = await self._fresh_tou_reading(timeout_s=TOU_FRESH_CYCLE_TIMEOUT_S)
+            fresh = await self._fresh_tou_reading(TOU_REFRESH_CYCLE)
             if self._writes_halted:
                 # Wycofanie, `freeze` albo zatrzymanie w trakcie czekania (do ~40 s): żaden zapis planu.
                 d = replace(d, status=BLOCKED, reason="gates_changed", writes=[])
@@ -2301,8 +2303,7 @@ class VolcastExecutor:
         rd = self.io.read(self._utcnow())
         if not self._hub_tou:                  # hub: świeży blok programów bierze sam `_run_tou_restore`
             rd = await self._fresh_direct_reading(rd)
-        report = await self._run_tou_restore(rd, fresh_timeout_s=TOU_FRESH_CYCLE_TIMEOUT_S) \
-            if rd is not None else None
+        report = await self._run_tou_restore(rd, refresh=TOU_REFRESH_CYCLE) if rd is not None else None
         done = report is not None and self._tou_restore_complete(report)
         if done:
             self._tou_restore_pending = False
@@ -2317,16 +2318,16 @@ class VolcastExecutor:
         return not (report.failed or report.held or report.unsupported or report.ambiguous)
 
     async def _run_tou_restore(self, rd: Reading, *,
-                               fresh_timeout_s: float = TOU_FRESH_TIMEOUT_S) -> TouReport | None:
+                               refresh: TouRefresh = TOU_REFRESH_DEFAULT) -> TouReport | None:
         """Powrót do programów właściciela (albo bazowych bez migawki); klucze przejęte przez właściciela
         zostają jego. None = brak świeżego odczytu programów.
 
         Hub HA: o tym, co jest właściciela (`restore_skips`) i co pisać, rozstrzyga świeży blok programów —
         odczyt cyklu bywa sprzed minut; bez niego żadnej ramki (ponowienie w następnym cyklu).
-        `fresh_timeout_s` — czekanie na jego odświeżenie: domyślnie krótkie (powrót poza cyklem,
-        `async_restore_now`), dłuższe podaje tylko działający cykl."""
+        `refresh` — nastawy jego odświeżenia: domyślnie krótkie czekanie i prośba tylko o stare czujniki
+        (powrót poza cyklem, `async_restore_now`); nastawy cyklu podaje tylko działający cykl."""
         if self._hub_tou:
-            rd = await self._fresh_tou_reading(timeout_s=fresh_timeout_s)
+            rd = await self._fresh_tou_reading(refresh)
             if rd is None:
                 return None
         reading = rd.source
@@ -2952,7 +2953,7 @@ class VolcastExecutor:
                 and not self.paused and not self._state.plan_only
                 and self._entry.options.get(OPT_CONTROL_MODE) == self.io.kind)
 
-    async def _restore(self, rd: Reading, *, tou_fresh_timeout_s: float = TOU_FRESH_TIMEOUT_S) -> None:
+    async def _restore(self, rd: Reading, *, tou_refresh: TouRefresh = TOU_REFRESH_DEFAULT) -> None:
         """Powrót do trybu bazowego: najpierw sam tryb, potem każda pozostała nastawa.
 
         Tryb bazowy jest neutralny i nie potrzebuje warunków, więc nie czeka na żadną
@@ -2964,8 +2965,8 @@ class VolcastExecutor:
         Tryb bezpośredni: tylko przy potwierdzonej tożsamości urządzenia (kolizja na łączu powrotu
         nie blokuje), na świeżym odczycie; okna czasowe wracają do programów właściciela.
 
-        `tou_fresh_timeout_s` (hub HA, okna czasowe): czekanie na odświeżenie czujników programów. Domyślnie
-        krótkie — powrót poza cyklem (`async_restore_now`) nie wydłuża zatrzymania; dłuższe podaje tylko
+        `tou_refresh` (hub HA, okna czasowe): nastawy odświeżenia czujników programów. Domyślne — krótkie
+        czekanie: powrót poza cyklem (`async_restore_now`) nie wydłuża zatrzymania; nastawy cyklu podaje tylko
         działający cykl (`_tick_locked`), bo tam nieudany powrót zostawiałby falownik z naszymi programami
         cykl po cyklu.
         """
@@ -2997,7 +2998,7 @@ class VolcastExecutor:
                 # z definicji) — odczyt „po zapisie” liczony z wieku telemetrii nic tu nie dodaje.
                 if self._state.tou_snapshot is None:
                     self._snapshot_lost()
-                await self._restore_tou(rd, fresh_timeout_s=tou_fresh_timeout_s)
+                await self._restore_tou(rd, refresh=tou_refresh)
                 return
             fresh = await self._fresh_direct_reading(rd)
             if fresh is None:
@@ -3115,9 +3116,9 @@ class VolcastExecutor:
                             "another integration uses it")
             await conn.async_stop()
 
-    async def _restore_tou(self, rd: Reading, *, fresh_timeout_s: float = TOU_FRESH_TIMEOUT_S) -> None:
+    async def _restore_tou(self, rd: Reading, *, refresh: TouRefresh = TOU_REFRESH_DEFAULT) -> None:
         """Utrata prawa w trybie okien czasowych: programy i włącznik właściciela z migawki."""
-        report = await self._run_tou_restore(rd, fresh_timeout_s=fresh_timeout_s)
+        report = await self._run_tou_restore(rd, refresh=refresh)
         if report is None or not self._tou_restore_complete(report):
             failed = () if report is None else tuple(dict.fromkeys([*report.failed, *report.held,
                                                                      *report.unsupported]))

@@ -25,6 +25,8 @@ from tests.sim.fixtures import deye_words
 START2, KEY2 = 149, "tou.2.start"          # start programu 2
 SOC1 = 166                                 # SoC programu 1
 TOU_LO, TOU_HI = 146, 177
+RECENT = 150                               # czujnik programów odpytany przez hub tuż przed prośbą
+CYCLE = direct_mod.TOU_REFRESH_CYCLE._asdict()   # nastawy działającego cyklu: próg wieku i czekanie razem
 
 
 def minimal_words() -> dict[int, int]:
@@ -496,7 +498,7 @@ async def test_tou_fresh_read_with_the_cycle_wait_outlasts_a_busy_hub(make_hass,
         h.clock.advance(30.0)
         busy_hub(h, 0.6)
         start, before = h.clock.now, timeouts(h)
-        fresh = await h.conn.async_read_tou_fresh(timeout_s=direct_mod.TOU_FRESH_CYCLE_TIMEOUT_S)
+        fresh = await h.conn.async_read_tou_fresh(**CYCLE)
         assert fresh is not None and fresh is h.conn.reading
         assert 14.0 < h.clock.now - start < 18.0 and timeouts(h) == before
         assert oldest_program_word_s(h) <= direct_mod.TOU_DECISION_MAX_AGE_S
@@ -513,7 +515,7 @@ async def test_tou_fresh_read_refuses_words_older_than_the_decision_bound(make_h
         h.clock.advance(30.0)
         busy_hub(h, 1.0)
         start, before = h.clock.now, timeouts(h)
-        assert await h.conn.async_read_tou_fresh(timeout_s=direct_mod.TOU_FRESH_CYCLE_TIMEOUT_S) is None
+        assert await h.conn.async_read_tou_fresh(**CYCLE) is None
         asked = len(refreshes(h))
         assert 24.0 < h.clock.now - start < 30.0 and timeouts(h) == before      # to nie limit czekania
         assert oldest_program_word_s(h) > direct_mod.TOU_DECISION_MAX_AGE_S
@@ -527,12 +529,12 @@ async def test_tou_fresh_read_refuses_words_older_than_the_decision_bound(make_h
 async def test_tou_fresh_read_never_returns_words_older_than_the_old_bound(make_hass, issues, per_sensor_s):
     """Okno, w którym zmiana właściciela nie jest widoczna, nie rośnie z dłuższym czekaniem: w chwili zwrotu
     odczytu żadne słowo programów nie jest starsze niż przy dawnym limicie (10 s wieku + 10 s czekania)."""
-    assert direct_mod.TOU_DECISION_MAX_AGE_S == direct_mod.TOU_FRESH_MAX_AGE_S + direct_mod.TOU_FRESH_TIMEOUT_S == 20.0
+    assert direct_mod.TOU_DECISION_MAX_AGE_S == 20.0          # jak dawniej: 10 s wieku + 10 s czekania
     h = await _hub(make_hass)
     try:
         h.clock.advance(30.0)
         busy_hub(h, per_sensor_s)
-        fresh = await h.conn.async_read_tou_fresh(timeout_s=direct_mod.TOU_FRESH_CYCLE_TIMEOUT_S)
+        fresh = await h.conn.async_read_tou_fresh(**CYCLE)
         if per_sensor_s <= 0.6:
             assert fresh is not None
         assert fresh is None or oldest_program_word_s(h) <= direct_mod.TOU_DECISION_MAX_AGE_S
@@ -554,8 +556,100 @@ async def test_slow_state_read_after_the_refresh_counts_toward_the_decision_boun
             h.clock.advance(poll_s)
             return out
         h.conn._poll = slow
-        fresh = await h.conn.async_read_tou_fresh(timeout_s=direct_mod.TOU_FRESH_CYCLE_TIMEOUT_S)
+        fresh = await h.conn.async_read_tou_fresh(**CYCLE)
         assert (fresh is not None) is ok
+    finally:
+        await h.close()
+
+
+# ── czujnik odpytany tuż przed prośbą: cykl prosi o wszystkie, powrót poza cyklem tylko o stare ──
+
+
+def asked(h, since: int = 0) -> set[int]:
+    """Adresy czujników, o których odpytanie poproszono (od wywołania numer `since`)."""
+    by_id = {eid: a for a, eid in h.hub.entities.items()}
+    out: set[int] = set()
+    for data in refreshes(h)[since:]:
+        ids = data["entity_id"]
+        out.update(by_id[e] for e in ([ids] if isinstance(ids, str) else ids))
+    return out
+
+
+def polled_recently(h, ago_s: float = 8.0) -> None:
+    """Hub odpytał jeden czujnik programów `ago_s` przed prośbą (własne odpytywanie użytkownika)."""
+    h.hub.refresh(RECENT)
+    h.clock.advance(ago_s)
+
+
+def test_cycle_refresh_settings_travel_together():
+    assert direct_mod.TOU_REFRESH_DEFAULT == (10.0, 10.0) == (direct_mod.TOU_FRESH_MAX_AGE_S,
+                                                              direct_mod.TOU_FRESH_TIMEOUT_S)
+    assert direct_mod.TOU_REFRESH_CYCLE == (0.0, 30.0)
+    assert set(CYCLE) == {"max_age_s", "timeout_s"}
+
+
+@pytest.mark.asyncio
+async def test_cycle_refresh_asks_for_every_program_sensor_also_a_recently_polled_one(make_hass, issues):
+    """Zajęty hub (ok. 15 s na 25 czujników), jeden czujnik odpytany 8 s przed prośbą: bez prośby o niego jego
+    słowo miałoby w chwili decyzji ok. 23 s — odmowa cykl po cyklu przy odpytywaniu zgranym z cyklem."""
+    h = await _hub(make_hass)
+    try:
+        h.clock.advance(30.0)
+        polled_recently(h)
+        busy_hub(h, 0.6)
+        n, start = len(refreshes(h)), h.clock.now
+        fresh = await h.conn.async_read_tou_fresh(**CYCLE)
+        assert asked(h, n) == {a for a in h.hub.entities if _tou(a)}
+        assert fresh is not None and 14.0 < h.clock.now - start < 18.0
+        assert oldest_program_word_s(h) <= direct_mod.TOU_DECISION_MAX_AGE_S
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_default_refresh_asks_only_for_stale_program_sensors_and_gives_up_early(make_hass, issues):
+    """Powrót poza cyklem bez zmian: prośba tylko o czujniki starsze niż 10 s, czekanie najwyżej 10 s."""
+    h = await _hub(make_hass)
+    try:
+        h.clock.advance(30.0)
+        polled_recently(h)
+        busy_hub(h, 0.6)
+        n, start = len(refreshes(h)), h.clock.now
+        assert await h.conn.async_read_tou_fresh() is None
+        assert asked(h, n) == {a for a in h.hub.entities if _tou(a)} - {RECENT}
+        assert h.clock.now - start < 12.0
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_write_waits_out_a_busy_hub_with_a_recently_polled_program_sensor(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        h.clock.advance(3700.0)
+        polled_recently(h)
+        busy_hub(h, 0.6)
+        n = len(h.service_writes())
+        await h.cycle(0.0, scan=tele(h))
+        assert h.ex.last_decision.status == "write" and len(h.service_writes()) > n
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_restore_outside_a_cycle_asks_only_for_stale_program_sensors(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(61.0)
+        polled_recently(h)
+        busy_hub(h, 0.6)
+        n, start, writes = len(refreshes(h)), h.clock.now, len(h.service_writes())
+        await h.ex.async_restore_now()
+        assert RECENT not in asked(h, n) and asked(h, n)
+        assert h.clock.now - start < 12.0 and len(h.service_writes()) == writes and h.ex.owned
     finally:
         await h.close()
 

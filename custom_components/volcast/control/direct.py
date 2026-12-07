@@ -42,7 +42,7 @@ import logging
 import math
 import time
 from datetime import timedelta
-from typing import Awaitable, Callable, Iterable, Mapping
+from typing import Awaitable, Callable, Iterable, Mapping, NamedTuple
 
 import homeassistant.util.dt as dt_util
 from homeassistant.core import callback
@@ -91,25 +91,46 @@ TIMEOUT_STREAK = 3
 _RECONNECT_CREDIT_MAX = 3
 RESOLVE_TIMEOUT_S = 2.0
 FRESH_WAIT_S = 10.0                 # powrót czeka na odpytywanie w toku najwyżej tyle
-# hub: czujnik programów ze stanem starszym niż tyle w chwili prośby dostaje `update_entity` przed zapisem
-# planu/powrotem (młodszy — nie: bez dokładania próśb do kolejki huba).
+# hub: odświeżenie słów programów (okna czasowe) przed zapisem planu, zapisem kontrolnym i powrotem. Dwie nastawy
+# idą zawsze RAZEM (`TouRefresh`): próg wieku stanu w chwili prośby (czujnik ze stanem starszym dostaje
+# `update_entity`) i czekanie na skutek.
+#
+# Poza cyklem wykonawcy — domyślnie (powrót przez `async_restore_now`: wyłączenie i usunięcie wpisu, zmiana
+# sterownika, wycofanie profilu): prosimy tylko o czujniki starsze niż 10 s i czekamy najwyżej 10 s. Te ścieżki
+# nie mogą się wydłużać.
 TOU_FRESH_MAX_AGE_S = 10.0
-# hub: czekanie na to odświeżenie — domyślne, krótkie. Obowiązuje powrót poza cyklem wykonawcy (wyłączenie i
-# usunięcie wpisu, zmiana sterownika, wycofanie profilu): te ścieżki nie mogą się wydłużać.
 TOU_FRESH_TIMEOUT_S = 10.0
-# hub: czekanie w działającym cyklu wykonawcy (zapis planu, zapis kontrolny drabiny, powrót w cyklu) — podawane
-# jawnie. Hub odpytuje ~25 czujników programów po jednym, w kolejce z resztą czujników użytkownika: sama bramka
-# RS485 (150 ms przerwy między zapytaniami) to ok. 5 s, ale przy ruchu ok. 3 zapytań/s od innych czujników
-# odświeżenie trwa ok. 15 s i w 10 s się nie mieści. Z czekaniem na odpytywanie w toku (`fresh_wait_s`) jedno
-# odświeżenie trzyma zamek wykonawcy i `_poll_lock` najwyżej ok. 40 s (< `EXECUTOR_INTERVAL_S`); w cyklu jest
-# zwykle jedno, drugie tylko przy powrocie po przerwanej sekwencji zapisów. Tik zegara w trakcie cyklu nie
-# startuje drugiego, a zatrzymanie czeka na zamek najwyżej `STOP_WRITE_TIMEOUT_S` — tak jak dotąd.
+# W działającym cyklu wykonawcy (zapis planu, zapis kontrolny drabiny, powrót w cyklu) — podawane jawnie.
+# Próg 0 = prośba o WSZYSTKIE czujniki programów: żadne słowo nie wchodzi w czekanie już kilka sekund stare, żeby
+# potem przekroczyć próg decyzji na hubie, który jest tylko zajęty (czujnik odpytany 8 s przed prośbą i 15 s
+# odświeżania reszty dawałyby słowo sprzed 23 s — przy odpytywaniu zgranym z cyklem 60 s co cykl). Koszt: najwyżej
+# ~25 odczytów więcej, tylko gdy cykl ma zapis do wykonania (cykl bez zapisu niczego nie odświeża).
+# Hub odpytuje czujniki po jednym, w kolejce z resztą czujników użytkownika: sama bramka RS485 (150 ms przerwy
+# między zapytaniami) to ok. 5 s, ale przy ruchu ok. 3 zapytań/s od innych czujników odświeżenie trwa 10–19 s.
+# Czekanie 30 s NIE oznacza 30 s na odświeżenie: od odczytu pierwszego czujnika do decyzji jest najwyżej
+# `TOU_DECISION_MAX_AGE_S`; reszta czekania pokrywa tylko kolejkę huba PRZED pierwszym odczytem. Z czekaniem na
+# odpytywanie w toku (`fresh_wait_s`) jedno odświeżenie trzyma zamek wykonawcy i `_poll_lock` najwyżej ok. 40 s
+# (< `EXECUTOR_INTERVAL_S`); w cyklu jest zwykle jedno, drugie tylko przy powrocie po przerwanej sekwencji
+# zapisów. Tik zegara w trakcie cyklu nie startuje drugiego, a zatrzymanie czeka na zamek najwyżej
+# `STOP_WRITE_TIMEOUT_S` — tak jak dotąd.
+TOU_FRESH_CYCLE_MAX_AGE_S = 0.0
 TOU_FRESH_CYCLE_TIMEOUT_S = 30.0
-# hub: najstarsze słowo programów w chwili zwrotu `async_read_tou_fresh` (czyli decyzji wykonawcy). Tyle samo, ile
-# dawał sam krótki limit (10 s wieku w chwili prośby + 10 s czekania) — dłuższe czekanie NIE wydłuża okna, w którym
-# zmiana właściciela na falowniku nie jest jeszcze widoczna w słowach. Hub, który odświeża czujniki programów
-# dłużej niż tyle od pierwszego do ostatniego, nie daje odczytu (brak zapisu, ponowienie w następnym cyklu).
-TOU_DECISION_MAX_AGE_S = TOU_FRESH_MAX_AGE_S + TOU_FRESH_TIMEOUT_S
+# hub: najstarsze słowo programów w chwili zwrotu `async_read_tou_fresh` (czyli decyzji wykonawcy), w obu
+# trybach. Tyle samo, ile dawał dawny pojedynczy limit (10 s wieku w chwili prośby + 10 s czekania) — dłuższe
+# czekanie NIE wydłuża okna, w którym zmiana właściciela na falowniku nie jest jeszcze widoczna w słowach. Hub,
+# który odświeża czujniki programów dłużej niż tyle od pierwszego do ostatniego, nie daje odczytu (brak zapisu,
+# ponowienie w następnym cyklu).
+TOU_DECISION_MAX_AGE_S = 20.0
+
+
+class TouRefresh(NamedTuple):
+    """Nastawy odświeżenia słów programów — para, żeby próg wieku i czekanie nie rozjechały się u wołających."""
+    max_age_s: float
+    timeout_s: float
+
+
+TOU_REFRESH_DEFAULT = TouRefresh(TOU_FRESH_MAX_AGE_S, TOU_FRESH_TIMEOUT_S)
+TOU_REFRESH_CYCLE = TouRefresh(TOU_FRESH_CYCLE_MAX_AGE_S, TOU_FRESH_CYCLE_TIMEOUT_S)
 HUB_MAP = "ha_modbus_map"           # odmowa: mapa czujników huba nie pokrywa bloków odczytu profilu
 HUB_WRITER_ISSUE = "ha_modbus_write_entity"  # zgłoszenie: encje zapisu `modbus` na naszych rejestrach
 HUB_SERVICE_WRITE = "modbus_service_write"   # przyczyna kolizji: obce wywołanie usługi zapisu na naszym hubie
@@ -812,13 +833,14 @@ class DirectConnection:
             self._poll_lock.release()
         return self.reading if fresh(self.reading) else None
 
-    async def async_read_tou_fresh(self, *, timeout_s: float = TOU_FRESH_TIMEOUT_S) -> DirectReading | None:
+    async def async_read_tou_fresh(self, *, max_age_s: float = TOU_FRESH_MAX_AGE_S,
+                                   timeout_s: float = TOU_FRESH_TIMEOUT_S) -> DirectReading | None:
         """Hub HA: odczyt, w którym słowa zapisu sterowania (okna czasowe: programy i włącznik) pochodzą ze
         stanów czujników odświeżonych tuż przed nim — czujniki programów bywają odpytywane rzadko, a wiek obrazu
         (`at_mono`) liczy tylko telemetria. Pod `_poll_lock` (nie przeplata się z odpytywaniem):
 
         1. `read_fresh` każdego ciągłego bloku tych słów (równolegle — jedno `update_entity` na blok czujników
-           starszych niż `TOU_FRESH_MAX_AGE_S` w chwili prośby, wspólne czekanie `timeout_s`);
+           ze stanem starszym niż `max_age_s` w chwili prośby; 0 = wszystkie; wspólne czekanie `timeout_s`);
         2. zwykły odczyt stanu (`_poll`): obraz huba to stany czujników, więc zawiera już odświeżone słowa (albo
            nowsze), a reszta odczytu (tożsamość, telemetria) przechodzi te same sprawdzenia co odpytywanie;
         3. próg wieku w chwili zwrotu: najstarszy stempel czujników tych słów, zmierzony PRZED odczytem stanu
@@ -827,9 +849,11 @@ class DirectConnection:
            decyduje na słowach, które w tej chwili mają najwyżej tyle; zapisane przez nas rejestry są zawsze po
            zapisie.
 
-        `timeout_s` zmienia tylko to, jak długo czekamy na hub, nigdy to, jak stare słowa przechodzą: domyślne
-        krótkie czekanie jest dla powrotu poza cyklem, `TOU_FRESH_CYCLE_TIMEOUT_S` podaje jawnie działający cykl
-        wykonawcy.
+        `max_age_s` i `timeout_s` zmieniają tylko to, o które czujniki prosimy i jak długo czekamy na hub, nigdy
+        to, jak stare słowa przechodzą (punkt 3 jest wspólny). Domyślne — powrót poza cyklem; działający cykl
+        wykonawcy podaje obie naraz (`TOU_REFRESH_CYCLE`): prośba o wszystkie czujniki i dłuższe czekanie. Na
+        samo odświeżenie — od odczytu pierwszego czujnika do zwrotu — jest wtedy i tak najwyżej
+        `TOU_DECISION_MAX_AGE_S`; dłuższe czekanie pokrywa tylko kolejkę huba przed pierwszym odczytem.
 
         None = nie hub, połączenie nieczynne, odpytywanie w toku dłużej niż `fresh_wait_s`, słowa nieodświeżone
         w czasie, za stare w chwili zwrotu albo odczyt stanu nieudany — wołający nie decyduje wtedy o zapisie
@@ -852,7 +876,7 @@ class DirectConnection:
             if self._stopped or self.client is None:
                 return None
             results = await asyncio.gather(
-                *(read_fresh(addr, n, max_age_s=TOU_FRESH_MAX_AGE_S, timeout_s=timeout_s)
+                *(read_fresh(addr, n, max_age_s=max_age_s, timeout_s=timeout_s)
                   for addr, n in runs), return_exceptions=True)
             failed = [r for r in results if isinstance(r, BaseException)]
             if failed:
