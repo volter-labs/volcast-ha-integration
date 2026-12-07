@@ -38,7 +38,7 @@ const PALETA = {
 };
 
 /** Słownik tekstów widocznych dla użytkownika. Język bierzemy z `hass.language`
- *  (każdy wariant `pl*` to polski, wszystko inne — angielski). */
+ *  (warianty `pl*`, `de*`; wszystko inne — angielski). */
 const I18N = {
   pl: {
     no_entity: 'Brak encji',
@@ -106,9 +106,49 @@ const I18N = {
     discharge_self: 'Battery → home', discharge_sell: 'Battery → grid',
     idle: 'Idle', grid_import: 'Grid import',
   },
+  de: {
+    no_entity: 'Entität fehlt',
+    no_plan: 'Kein Plan aus der Cloud',
+    control_on: 'Steuerung aktiv',
+    control_off: 'Steuerung ausgeschaltet',
+    control_paused_account: 'Steuerung vom Konto pausiert',
+    control_no_cloud: 'Steuerung pausiert — keine Verbindung zur Cloud',
+    control_paused_foreign: 'Pausiert — Wechselrichter-Einstellungen wurden von anderer Stelle geändert',
+    control_trial: 'Testmodus (ohne Schreibzugriff)',
+    soc: 'SoC', pv: 'PV', home: 'Haus', battery: 'Batterie', grid: 'Netz',
+    import: 'Bezug', export: 'Einspeisung',
+    soc_forecast: 'SoC-Prognose',
+    soc_forecast_hint: 'Prognose (davor: vergangene Stunden)',
+    price_this_hour: 'Preis dieser Stunde',
+    price_buy: 'Kaufpreis',
+    price_sell: 'Verkaufspreis',
+    plan_until: 'Plan bis',
+    power_unset: 'Leistung nicht vorgegeben',
+    plan_target: 'Planziel',
+    source: 'Quelle',
+    purpose: 'Zweck',
+    export_blocked: 'Einspeisung gesperrt',
+    past_hour: 'vergangene Stunde',
+    from_measurement: 'aus Messung',
+    fallback: 'Fallback',
+    price_unit: 'PLN/kWh',
+    source_pv: 'PV', source_grid: 'Netz', purpose_sell: 'Verkauf', purpose_self: 'Haus',
+    card_description: 'Speicher-Cockpit: aktuelle Wechselrichterwerte, Cloud-Plan und SoC-Prognose.',
+    self_consume: 'Eigenverbrauch', export_pv: 'PV → Netz',
+    charge_from_pv: 'Laden aus PV', charge_from_grid: 'Laden aus dem Netz',
+    discharge_self: 'Batterie → Haus', discharge_sell: 'Batterie → Netz',
+    idle: 'Leerlauf', grid_import: 'Netzbezug',
+  },
 };
 
-const jezyk = (hass) => (hass && hass.language || '').toLowerCase().startsWith('pl') ? 'pl' : 'en';
+/** Język karty z `hass.language` (prefiks: `pl*`, `de*`; reszta — angielski).
+ *  Kolejny język = jeden słownik w `I18N` + jeden wpis w `LOKALE`. */
+const LOKALE = { pl: 'pl-PL', de: 'de-DE', en: 'en-GB' };
+const jezyk = (hass) => {
+  const kod = (hass && hass.language || '').toLowerCase();
+  return Object.keys(I18N).find((j) => j !== 'en' && kod.startsWith(j)) || 'en';
+};
+
 const tlumacz = (hass, klucz) => (I18N[jezyk(hass)] || I18N.en)[klucz] || klucz;
 
 /** Kierunek slotu — do PROGNOZY SoC, nie do nazywania godziny.
@@ -602,7 +642,7 @@ class VolcastPlanCard extends HTMLElement {
     if (v == null) return '—';
     const lang = jezyk(this._hass);
     // Do 3 miejsc, bo ceny taryf bywają 3-cyfrowe (0,328; 0,0765) — dwa miejsca zaokrągliłyby je mylnie.
-    const liczba = Number(v).toLocaleString(lang === 'pl' ? 'pl-PL' : 'en-GB',
+    const liczba = Number(v).toLocaleString(LOKALE[lang],
       { minimumFractionDigits: 2, maximumFractionDigits: 3 });
     return liczba + ' ' + jednostkaCeny(waluta, this._t('price_unit'));
   }
@@ -621,7 +661,7 @@ class VolcastPlanCard extends HTMLElement {
   _stopka(a, slots) {
     const lang = jezyk(this._hass);
     const doKiedy = a.valid_until
-      ? new Date(a.valid_until).toLocaleString(lang === 'pl' ? 'pl-PL' : 'en-GB',
+      ? new Date(a.valid_until).toLocaleString(LOKALE[lang],
         { weekday: 'short', hour: '2-digit', minute: '2-digit' })
       : '—';
     // Sensor nie ma ceny na najwyższym poziomie atrybutów — karta liczy ją z bieżącego
