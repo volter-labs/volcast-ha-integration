@@ -13,6 +13,7 @@ import dataclasses
 
 import pytest
 
+from custom_components.volcast.control import direct as direct_mod
 from custom_components.volcast.core.modbus.blocks import read_plan
 from custom_components.volcast.core.slot import parse_schedule
 from tests.control.test_executor_direct import (  # noqa: F401 — fixture `issues`
@@ -311,7 +312,7 @@ async def test_control_write_resends_the_fresh_program_word(make_hass, issues):
 async def test_network_transport_never_asks_for_a_program_refresh(make_hass, rtu_tcp_sim, deye_bank, issues):
     h = await _deye(make_hass, rtu_tcp_sim).start(raw=TOU_RAW)
 
-    async def refuse():
+    async def refuse(**_kw):
         raise AssertionError("program refresh on a network transport")
     h.conn.async_read_tou_fresh = refuse
     try:
@@ -359,6 +360,286 @@ async def test_tou_fresh_read_is_hub_only(make_hass, rtu_tcp_sim, issues):
         await h.close()
 
 
+def busy_hub(h, per_sensor_s: float, *, on_refresh=None) -> None:
+    """Hub zajęty czujnikami użytkownika: czujnik programów, o który proszono, dostaje nowy stan dopiero w swojej
+    kolejce — jeden na `per_sensor_s`, w kolejności próśb (bloki programów po sobie). Czujniki tożsamości od razu
+    (jej limit czasu to osobna sprawa). `on_refresh(adres)` — tuż po odczycie czujnika z magistrali."""
+    by_id = {eid: a for a, eid in h.hub.entities.items()}
+    queue: list[tuple[float, int]] = []
+
+    async def enqueue(data):
+        ids = data["entity_id"]
+        for eid in [ids] if isinstance(ids, str) else ids:
+            if not _tou(by_id[eid]):
+                h.hub.refresh(by_id[eid])
+                continue
+            due = max(queue[-1][0] if queue else 0.0, h.clock.now) + per_sensor_s
+            queue.append((due, by_id[eid]))
+    h.hass.services.handlers[("homeassistant", "update_entity")] = enqueue
+    transport = h.conn.client.transport
+    wait = transport._sleep
+
+    async def sleep(dt):
+        await wait(dt)
+        while queue and queue[0][0] <= h.clock.now:
+            addr = queue.pop(0)[1]
+            h.hub.refresh(addr)
+            if on_refresh is not None:
+                on_refresh(addr)
+    transport._sleep = sleep
+
+
+def oldest_program_word_s(h) -> float:
+    """Wiek najstarszego stanu czujnika programów (i włącznika) — liczony ze stempli stanów, niezależnie od kodu."""
+    now = h.hub.utcnow()
+    return max((now - h.hass.states.get(eid).last_updated).total_seconds()
+               for a, eid in h.hub.entities.items() if _tou(a))
+
+
+def timeouts(h) -> int:
+    return h.conn.client.transport.stats.timeouts
+
+
+@pytest.mark.asyncio
+async def test_tou_fresh_read_gives_up_after_the_short_wait_by_default(make_hass, issues):
+    """25 czujników programów po 0,6 s = ok. 15 s: bloki 146 i 148–159 zdążają przed 10 s, blok 166–177 po.
+    Bez jawnie podanego czekania (powrót poza cyklem) odczyt poddaje się po `TOU_FRESH_TIMEOUT_S`."""
+    assert direct_mod.TOU_FRESH_TIMEOUT_S == 10.0
+    h = await _hub(make_hass)
+    try:
+        h.clock.advance(30.0)                               # czujniki programów starsze niż 10 s
+        busy_hub(h, 0.6)
+        start, before = h.clock.now, timeouts(h)
+        assert await h.conn.async_read_tou_fresh() is None
+        assert h.clock.now - start < 12.0 and timeouts(h) == before + 1     # jeden blok nie zdążył
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_tou_fresh_read_with_the_cycle_wait_outlasts_a_busy_hub(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        h.clock.advance(30.0)
+        busy_hub(h, 0.6)
+        start, before = h.clock.now, timeouts(h)
+        fresh = await h.conn.async_read_tou_fresh(timeout_s=direct_mod.TOU_FRESH_CYCLE_TIMEOUT_S)
+        assert fresh is not None and fresh is h.conn.reading
+        assert 14.0 < h.clock.now - start < 18.0 and timeouts(h) == before
+        assert oldest_program_word_s(h) <= direct_mod.TOU_DECISION_MAX_AGE_S
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_tou_fresh_read_refuses_words_older_than_the_decision_bound(make_hass, issues):
+    """25 czujników po 1 s = ok. 25 s: odświeżenie mieści się w czekaniu cyklu, ale słowa odczytane na początku
+    są w chwili decyzji starsze niż `TOU_DECISION_MAX_AGE_S` — brak odczytu, bez nowej prośby o odpytanie."""
+    h = await _hub(make_hass)
+    try:
+        h.clock.advance(30.0)
+        busy_hub(h, 1.0)
+        start, before = h.clock.now, timeouts(h)
+        assert await h.conn.async_read_tou_fresh(timeout_s=direct_mod.TOU_FRESH_CYCLE_TIMEOUT_S) is None
+        asked = len(refreshes(h))
+        assert 24.0 < h.clock.now - start < 30.0 and timeouts(h) == before      # to nie limit czekania
+        assert oldest_program_word_s(h) > direct_mod.TOU_DECISION_MAX_AGE_S
+        assert len(refreshes(h)) == asked
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_sensor_s", [0.0, 0.2, 0.4, 0.6, 0.7, 0.8, 0.9, 1.0, 1.15])
+async def test_tou_fresh_read_never_returns_words_older_than_the_old_bound(make_hass, issues, per_sensor_s):
+    """Okno, w którym zmiana właściciela nie jest widoczna, nie rośnie z dłuższym czekaniem: w chwili zwrotu
+    odczytu żadne słowo programów nie jest starsze niż przy dawnym limicie (10 s wieku + 10 s czekania)."""
+    assert direct_mod.TOU_DECISION_MAX_AGE_S == direct_mod.TOU_FRESH_MAX_AGE_S + direct_mod.TOU_FRESH_TIMEOUT_S == 20.0
+    h = await _hub(make_hass)
+    try:
+        h.clock.advance(30.0)
+        busy_hub(h, per_sensor_s)
+        fresh = await h.conn.async_read_tou_fresh(timeout_s=direct_mod.TOU_FRESH_CYCLE_TIMEOUT_S)
+        if per_sensor_s <= 0.6:
+            assert fresh is not None
+        assert fresh is None or oldest_program_word_s(h) <= direct_mod.TOU_DECISION_MAX_AGE_S
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poll_s,ok", [(5.0, True), (25.0, False)])
+async def test_slow_state_read_after_the_refresh_counts_toward_the_decision_bound(make_hass, issues, poll_s, ok):
+    """Próg wieku liczony w chwili zwrotu, po odczycie stanu — słowa starzeją się także w jego trakcie."""
+    h = await _hub(make_hass)
+    try:
+        h.clock.advance(30.0)
+        poll = h.conn._poll
+
+        async def slow():
+            out = await poll()
+            h.clock.advance(poll_s)
+            return out
+        h.conn._poll = slow
+        fresh = await h.conn.async_read_tou_fresh(timeout_s=direct_mod.TOU_FRESH_CYCLE_TIMEOUT_S)
+        assert (fresh is not None) is ok
+    finally:
+        await h.close()
+
+
+# ── czekanie cyklu (wykonawca): zapis planu, zapis kontrolny, powrót w cyklu; powrót poza cyklem — krótko ──
+
+
+@pytest.mark.asyncio
+async def test_plan_write_waits_out_a_busy_hub(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        busy_hub(h, 0.6)
+        n = len(h.service_writes())
+        await h.cycle(3700.0, scan=tele(h))
+        assert h.ex.last_decision.status == "write" and len(h.service_writes()) > n
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_write_on_a_hub_slower_than_the_decision_bound_stays_blocked(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        busy_hub(h, 1.0)
+        n = len(h.service_writes())
+        calls = count_writer(h)
+        await h.cycle(3700.0, scan=tele(h))
+        assert calls == [] and len(h.service_writes()) == n
+        d = h.ex.last_decision
+        assert (d.status, d.reason) == ("blocked", "tou_refresh_failed") and not h.ex.paused
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_control_write_waits_out_a_busy_hub(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(30.0)
+        busy_hub(h, 0.6)
+        n = len(h.service_writes())
+        assert await h.ex.async_control_write() is True
+        assert [w["address"] for w in h.service_writes()[n:]] == [SOC1]
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_restore_in_a_cycle_waits_out_a_busy_hub(make_hass, issues):
+    """Utrata prawa w działającym cyklu: powrót czeka jak zapis planu — inaczej na zajętym hubie plan by się
+    zapisywał, a oddanie falownika nie dochodziło nigdy."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        busy_hub(h, 0.6)
+        await h.ex.async_set_consent(False)
+        await h.cycle(61.0, scan=tele(h))
+        assert not h.ex.owned and h.ex.last_decision.status == "restore"
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_failure_restore_in_a_cycle_waits_out_a_busy_hub(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        busy_hub(h, 0.6)
+        h.ex._tou_restore_pending = True
+        await h.cycle(61.0, scan=tele(h))
+        assert not h.ex._tou_restore_pending and h.ex.last_decision.reason == "tou_owner_programs"
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_restore_outside_a_cycle_keeps_the_short_wait(make_hass, issues):
+    """`async_restore_now` (wyłączenie i usunięcie wpisu, zmiana sterownika, wycofanie profilu): zatrzymanie nie
+    wydłuża się — odczyt poddaje się po 10 s, bez ramki; własność zostaje (ponowienie należy do wołającego)."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(61.0)
+        busy_hub(h, 0.6)
+        n = len(h.service_writes())
+        calls = count_writer(h)
+        start = h.clock.now
+        await h.ex.async_restore_now()
+        assert h.clock.now - start < 12.0
+        assert calls == [] and len(h.service_writes()) == n and h.ex.owned
+    finally:
+        await h.close()
+
+
+# ── zmiana właściciela w trakcie czekania ──
+
+
+@pytest.mark.asyncio
+async def test_owner_change_before_its_sensor_refresh_during_the_wait_is_a_takeover(make_hass, issues):
+    """Zmiana w trakcie długiego czekania, zanim hub odczyta ten czujnik: widać ją w odświeżonych słowach."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        owner = h.hub.bank[SOC1 + 1] - 7
+
+        def change(addr):
+            if addr == TOU_LO:                              # pierwszy czujnik kolejki; 167 czeka jeszcze ok. 8 s
+                h.hub.bank[SOC1 + 1] = owner
+        busy_hub(h, 0.6, on_refresh=change)
+        n = len(h.service_writes())
+        await h.cycle(3700.0, scan=tele(h))
+        assert len(h.service_writes()) == n and h.ex.paused
+        assert h.hub.bank[SOC1 + 1] == owner
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_sensor_s", [0.2, 0.6])
+async def test_known_limit_owner_change_after_its_sensor_refresh_is_not_seen(make_hass, issues, per_sensor_s):
+    """ZNANE OGRANICZENIE (nie cel): zmiana właściciela, która trafia w rejestr PO odczycie jego czujnika, a przed
+    naszą ramką, nie jest widoczna w odświeżonych słowach — zapis planu ją nadpisuje. Tak samo przy szybkim hubie
+    (0,2 s na czujnik, mieści się w dawnych 10 s) i przy zajętym (0,6 s, tylko z czekaniem cyklu); test pilnuje, że
+    dłuższe czekanie tego okna nie powiększa: od odczytu czujnika do decyzji najwyżej `TOU_DECISION_MAX_AGE_S`."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        seen: dict = {}
+
+        def change(addr):
+            if addr == SOC1 + 1 and not seen:
+                seen["at"] = h.clock.now
+                h.hub.bank[addr] -= 7                       # falownik ma nową wartość, czujnik — jeszcze starą
+                seen["owner"] = h.hub.bank[addr]
+        busy_hub(h, per_sensor_s, on_refresh=change)
+        real = h.conn.async_read_tou_fresh
+
+        async def timed(**kw):
+            out = await real(**kw)
+            seen.setdefault("decided", h.clock.now)
+            return out
+        h.conn.async_read_tou_fresh = timed
+        await h.cycle(3700.0, scan=tele(h))
+        assert h.ex.last_decision.status == "write" and not h.ex.paused
+        assert h.hub.bank[SOC1 + 1] != seen["owner"]         # nadpisane naszym planem
+        assert seen["decided"] - seen["at"] <= direct_mod.TOU_DECISION_MAX_AGE_S
+    finally:
+        await h.close()
+
+
 # ── bramki po świeżym odczycie, obejście progu rozjazdu, decyzja ze świeżego odczytu ──
 
 
@@ -372,8 +653,8 @@ async def test_flag_set_during_the_program_refresh_stops_the_plan_write(make_has
         await _new_plan(h)
         real = h.conn.async_read_tou_fresh
 
-        async def flagged():
-            out = await real()
+        async def flagged(**kw):
+            out = await real(**kw)
             setattr(h.ex, flag, True)
             return out
         h.conn.async_read_tou_fresh = flagged
@@ -396,8 +677,8 @@ async def test_flag_set_during_the_program_refresh_stops_the_control_write(make_
         h.clock.advance(30.0)
         real = h.conn.async_read_tou_fresh
 
-        async def flagged():
-            out = await real()
+        async def flagged(**kw):
+            out = await real(**kw)
             setattr(h.ex, flag, True)
             return out
         h.conn.async_read_tou_fresh = flagged
@@ -422,9 +703,9 @@ async def test_takeover_on_the_fresh_block_ignores_the_reading_age(make_hass, is
         await _new_plan(h)
         real = h.conn.async_read_tou_fresh
 
-        async def aged():
+        async def aged(**kw):
             cycle = h.conn.reading
-            fresh = await real()
+            fresh = await real(**kw)
             if fresh is None:
                 return None
             at = cycle.at_mono if age == "same_as_cycle" else h.io.drift._last_write_end - 1.0
