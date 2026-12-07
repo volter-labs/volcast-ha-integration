@@ -57,7 +57,25 @@ STOP_DETAILS = {
 }
 MAX_DETAIL = 120
 MAX_DEVIATION_PCT = 30.0
-READ_TIMEOUT = timedelta(minutes=10)          # szczebel 2 bez spójnego odczytu → `read_failed`
+# Szczebel 2 bez spójnego odczytu i szczebel 4 bez próby zapisu kontrolnego (`WRITE_NOT_ATTEMPTED`) dłużej niż
+# tyle → `read_failed`.
+READ_TIMEOUT = timedelta(minutes=10)
+
+
+class _NotAttempted:
+    """Wynik zapisu kontrolnego „bez próby”: żadna ramka nie wyszła na łącze. Osobna wartość — nie None (zapis
+    wysłany albo niepewny, bez potwierdzonego odczytu) i nie prawda (`bool` daje fałsz), więc nie da się jej
+    wziąć ani za wynik zapisu, ani za sukces."""
+    __slots__ = ()
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "WRITE_NOT_ATTEMPTED"
+
+
+WRITE_NOT_ATTEMPTED = _NotAttempted()
 # Zmiana właściciela w próbie (szczebel 3) = nowa baza; stop dopiero przy tej liczbie serii zmian. Seria to
 # okno `CHANGE_SERIES_GAP` od jej POCZĄTKU (nie od poprzedniej zmiany): sterownik zapisujący co kilka minut
 # otwiera nową serię co 10 min i zostaje zatrzymany w ok. 20 min, a nie trwa jako jedna seria bez końca.
@@ -105,6 +123,7 @@ class LadderState:
     measured_w: int | None = None
     deviation_pct: float | None = None
     samples: list = field(default_factory=list)   # (moc ładowania W, SoC %) — tylko w pamięci
+    write_wait_since: datetime | None = None  # pierwszy zapis kontrolny „bez próby” tego podejścia — tylko w pamięci
 
 
 def device_key(salt: bytes, identity: str) -> str:
@@ -167,6 +186,7 @@ class Ladder:
         s = self.state
         s.rung, s.state, s.since, s.next_at = rung, state, now, next_at
         s.stop_reason = s.stop_detail = None
+        s.write_wait_since = None
         if rung == RUNG_TRIAL and state == RUNNING:
             s.trial_started, s.would_write, s.foreign_writes, s.hours_done = now, 0, 0, 0.0
             s.change_series, s.series_started_at = 0, None
@@ -182,6 +202,7 @@ class Ladder:
         s.state, s.since, s.next_at = STOPPED, now, None
         s.stop_reason, s.stop_detail = reason, STOP_DETAILS[reason][:MAX_DETAIL]
         s.samples = []
+        s.write_wait_since = None
 
     def _to_control_write(self, now: datetime) -> None:
         """Zapis kontrolny przy zgodzie, bez niej czekanie przed nim (`rung 4, waiting`)."""
@@ -258,9 +279,21 @@ class Ladder:
         elif not given and self._active() and s.rung >= RUNG_CONTROL_WRITE and not self._waiting_for_consent():
             self._stop(CONSENT_REVOKED, now)
 
-    def write_result(self, readback_equal: bool | None, now: datetime) -> None:
-        """Wynik zapisu kontrolnego: True = odczyt zwrotny równy, False = różny, None = odczyt nieudany."""
+    def write_result(self, readback_equal: bool | None | _NotAttempted, now: datetime) -> None:
+        """Wynik zapisu kontrolnego: True = odczyt zwrotny równy, False = różny, None = bez potwierdzonego
+        wyniku (zapis wysłany albo niepewny, odczyt nieudany) — stop od razu.
+
+        `WRITE_NOT_ATTEMPTED` = żadna ramka nie wyszła: szczebel zostaje w toku, wołający ponawia w następnym
+        kroku. Stop `read_failed` dopiero, gdy od PIERWSZEGO takiego wyniku tego podejścia minie `READ_TIMEOUT`
+        bez próby, która doszła do skutku (czekanie szczebla na gotowe łącze — bez wyniku — limitu nie zużywa)."""
         if not (self.state.rung == RUNG_CONTROL_WRITE and self.state.state == RUNNING):
+            return
+        if readback_equal is WRITE_NOT_ATTEMPTED:
+            s = self.state
+            if s.write_wait_since is None:
+                s.write_wait_since = now
+            elif now - s.write_wait_since >= READ_TIMEOUT:
+                self._stop(READ_FAILED, now)
             return
         if readback_equal is True and not self.params.window:
             self._verified(now)
@@ -297,6 +330,7 @@ class Ladder:
         s = self.state
         s.state, s.since, s.next_at, s.samples = VERIFIED, now, None, []
         s.stop_reason = s.stop_detail = None
+        s.write_wait_since = None
 
     def mark_migrated(self, now: datetime) -> None:
         """Urządzenie, którym sterowaliśmy przed aktualizacją: zweryfikowane bez przejścia drabiny."""

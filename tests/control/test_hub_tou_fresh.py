@@ -14,6 +14,7 @@ import dataclasses
 import pytest
 
 from custom_components.volcast.control import direct as direct_mod
+from custom_components.volcast.core.control.ladder import WRITE_NOT_ATTEMPTED
 from custom_components.volcast.core.modbus.blocks import read_plan
 from custom_components.volcast.core.slot import parse_schedule
 from tests.control.test_executor_direct import (  # noqa: F401 — fixture `issues`
@@ -301,6 +302,78 @@ async def test_control_write_resends_the_fresh_program_word(make_hass, issues):
         h.hub.bank[SOC1] = owner
         assert await h.ex.async_control_write() is True
         assert h.hub.bank[SOC1] == owner
+    finally:
+        await h.close()
+
+
+# ── zapis kontrolny: „bez próby” (żadnej ramki) a zapis wysłany bez potwierdzenia ──
+
+
+@pytest.mark.asyncio
+async def test_control_write_without_a_program_refresh_reports_not_attempted(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(30.0)
+        block_refresh(h, range(166, 172))
+        n = len(h.service_writes())
+        calls = count_writer(h)
+        assert await h.ex.async_control_write() is WRITE_NOT_ATTEMPTED
+        assert calls == [] and len(h.service_writes()) == n
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_control_write_sent_without_a_read_back_is_not_reported_as_not_attempted(make_hass, issues):
+    """Ramka wyszła, czujnik nie pokazał stanu po zapisie: wynik niepewny (None) — nigdy „bez próby”."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(30.0)
+        n = len(h.service_writes())
+        h.hub.on_write = lambda _data: block_refresh(h, [SOC1])
+        assert await h.ex.async_control_write() is None
+        assert [w["address"] for w in h.service_writes()[n:]] == [SOC1]
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["_withdrawn", "_frozen", "_stopped", "_disabled"])
+async def test_flag_set_during_a_failed_program_refresh_keeps_the_plain_no_result(make_hass, issues, flag):
+    """Wycofanie, zatrzymanie albo wyłączenie w trakcie czekania wygrywa z brakiem odczytu: wynik jak dotąd (None)."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(30.0)
+
+        async def flagged(**_kw):
+            setattr(h.ex, flag, True)
+            return None
+        h.conn.async_read_tou_fresh = flagged
+        n = len(h.service_writes())
+        assert await h.ex.async_control_write() is None
+        assert len(h.service_writes()) == n
+    finally:
+        setattr(h.ex, flag, False)
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_network_transport_control_write_without_a_fresh_reading_is_unchanged(make_hass, rtu_tcp_sim, deye_bank,
+                                                                                     issues):
+    """Poza hubem brak odczytu po naszym zapisie daje jak dotąd None."""
+    h = await _deye(make_hass, rtu_tcp_sim).start(raw=TOU_RAW)
+    try:
+        await h.ex.async_tick()
+        assert h.ex.owned and h.ex.last_decision.status == "write"
+
+        async def none(_after):
+            return None
+        h.conn.async_read_fresh = none
+        n = len(deye_bank.writes)
+        assert await h.ex.async_control_write() is None and len(deye_bank.writes) == n
     finally:
         await h.close()
 

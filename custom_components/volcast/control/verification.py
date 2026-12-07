@@ -381,9 +381,11 @@ class VerificationRunner:
             # Zapis kontrolny dopiero przy gotowym urządzeniu (warunek szczebla 1): w trybie bezpośrednim
             # łącze z potwierdzoną tożsamością, w trybie encji dostępna encja trybu. Po aktualizacji runner
             # startuje PRZED łączem (start łącza to zadanie w tle), a encje falownika bywają jeszcze
-            # `unavailable` — wynik „bez próby” (None) dałby wtedy fałszywy stop `read_failed`. Do gotowości
+            # `unavailable` — brak wyniku (None) dałby wtedy fałszywy stop `read_failed`. Do gotowości
             # szczebel 4 czeka w toku; zapis idzie w kroku po cyklu wykonawcy. Zapis wykonany przy gotowym
-            # urządzeniu z nieudanym odczytem zwrotnym nadal stopuje od razu.
+            # urządzeniu z nieudanym odczytem zwrotnym nadal stopuje od razu. Hub bez świeżego bloku programów
+            # (`WRITE_NOT_ATTEMPTED`, żadnej ramki): szczebel zostaje w toku i ponawia w kroku po następnym
+            # cyklu; stop `read_failed` po `READ_TIMEOUT` bez próby — rozstrzyga `Ladder.write_result`.
             result = await self._ex.async_control_write()
             if self._parked() or self._stopped:
                 return                               # własny sterownik albo rozładunek w trakcie zapisu — bez stopu

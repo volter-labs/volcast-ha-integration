@@ -164,6 +164,7 @@ from ..core.control.conflict import drifted_keys
 from ..core.control.cycle import (BLOCKED, DRY_RUN, ERROR, IDLE, WRITE, ControlMemory, CycleDecision, Gates, Limits,
                                   Telemetry, commit, decide_cycle, same_value)
 from ..core.control.group_writes import GROUP_KEYS, GroupReport, async_run_group_writes, order_group
+from ..core.control.ladder import WRITE_NOT_ATTEMPTED
 from ..core.control.readings import RawState, normalize_readings
 from ..core.control.select import ProfileChoice, control_verified
 from ..core.control.takeover import FOREIGN_PAUSE_S, first_change_takes_over, is_foreign_change
@@ -587,11 +588,16 @@ class VolcastExecutor:
             self._verify_restore = True
         await self.async_tick()
 
-    async def async_control_write(self) -> bool | None:
+    async def async_control_write(self):
         """Zapis kontrolny drabiny: bieżący tryb falownika zapisany ponownie i odczytany z powrotem.
 
         True = odczyt zwrotny równy, False = różny albo odmowa, None = bez wyniku (brak potwierdzonej
-        tożsamości, odczytu trybu albo błąd łącza). Bez własności i migawki — wartość się nie zmienia."""
+        tożsamości, odczytu trybu albo błąd łącza — także po wysłanej ramce). Bez własności i migawki —
+        wartość się nie zmienia.
+
+        `WRITE_NOT_ATTEMPTED` (hub HA, okna czasowe): brak świeżego bloku programów — zwracane w jednym miejscu,
+        PRZED pisarzem, więc żadna ramka nie wyszła; drabina ponawia w następnym cyklu zamiast stopu. Każdy
+        wynik po wywołaniu pisarza to True, False albo None."""
         if self._profile is None or self._stopped or self._frozen or self._disabled or self._withdrawn \
                 or not writes_allowed(self._profile):     # profil z feedu: tylko odczyt
             return None
@@ -601,6 +607,7 @@ class VolcastExecutor:
                 # trybu neutralnego przy zatrzymaniu żaden zapis kontrolny już nie idzie.
                 return None
             direct = self._direct
+            hub_tou = self._hub_tou
             rd = self.io.read(self._utcnow())
             if direct is not None:
                 if not await direct.async_identity_ok():
@@ -608,12 +615,13 @@ class VolcastExecutor:
                 # Hub HA (okna czasowe): słowo programu do ponownego zapisu ze świeżego bloku programów — sam
                 # wystarcza (słowa po naszym zapisie z definicji, nowy odczyt); odczyt „po zapisie” liczony z wieku
                 # telemetrii nic tu nie dodaje.
-                rd = await (self._fresh_tou_reading(timeout_s=TOU_FRESH_CYCLE_TIMEOUT_S) if self._hub_tou
+                rd = await (self._fresh_tou_reading(timeout_s=TOU_FRESH_CYCLE_TIMEOUT_S) if hub_tou
                             else self._fresh_direct_reading(rd))
-                if rd is None:
-                    return None
                 if self._state.plan_only or self._writes_halted:
                     return None                       # zmiana w trakcie czekania na odczyt — bez zapisu
+                if rd is None:
+                    # Hub: czujniki programów nie odświeżyły się w czasie (zajęty hub) — nic nie wysłano.
+                    return WRITE_NOT_ATTEMPTED if hub_tou else None
             if self._profile.control_model == "time_window":
                 writes, current = self._tou_control_write(rd), None
             else:

@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 from custom_components.volcast.core.control.ladder import (
-    IDLE, RUNNING, STOP_REASONS, STOPPED, VERIFIED, WAITING, Ladder, LadderParams, device_key)
+    IDLE, READ_TIMEOUT, RUNNING, STOP_REASONS, STOPPED, VERIFIED, WAITING, WRITE_NOT_ATTEMPTED, Ladder, LadderParams,
+    device_key)
 
 T0 = datetime(2026, 9, 23, 8, 0, tzinfo=timezone.utc)
 P = LadderParams(trial_hours=24, window_minutes=15, window_power_w=500)
@@ -218,6 +219,79 @@ def test_control_write_read_back_decides(readback, reason):
     t = to_trial_end(lad)
     lad.write_result(readback, t + timedelta(seconds=5))
     assert (lad.state.rung, lad.state.state, lad.state.stop_reason) == (4, STOPPED, reason)
+
+
+# ── zapis kontrolny „bez próby” (żadna ramka nie wyszła) ──
+
+
+def test_not_attempted_is_neither_a_result_nor_truthy():
+    assert not WRITE_NOT_ATTEMPTED and WRITE_NOT_ATTEMPTED is not None
+    assert WRITE_NOT_ATTEMPTED != False and WRITE_NOT_ATTEMPTED != True  # noqa: E712 — celowo: inna wartość
+
+
+def test_control_write_not_attempted_keeps_the_rung_running():
+    lad = started(1)
+    t = to_trial_end(lad)
+    since = lad.state.since
+    for minutes in (0, 1, 9):
+        lad.write_result(WRITE_NOT_ATTEMPTED, t + timedelta(minutes=minutes))
+        assert (lad.state.rung, lad.state.state, lad.state.stop_reason) == (4, RUNNING, None)
+    assert lad.state.since == since and "write_wait_since" not in lad.to_record()
+    lad.write_result(True, t + timedelta(minutes=9, seconds=30))
+    assert (lad.state.rung, lad.state.state) == (5, WAITING)
+
+
+def test_control_write_not_attempted_for_the_read_timeout_stops_with_read_failed():
+    lad = started(1)
+    t = to_trial_end(lad)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t + READ_TIMEOUT - timedelta(seconds=1))
+    assert lad.state.state == RUNNING
+    lad.write_result(WRITE_NOT_ATTEMPTED, t + READ_TIMEOUT)
+    assert (lad.state.rung, lad.state.state, lad.state.stop_reason) == (4, STOPPED, "read_failed")
+
+
+def test_control_write_wait_counts_from_the_first_not_attempted_result_not_from_the_rung_start():
+    """Szczebel 4 czekający na gotowe łącze (bez wyniku) nie zużywa limitu."""
+    lad = started(1)
+    t = to_trial_end(lad)
+    late = t + timedelta(hours=2)
+    lad.write_result(WRITE_NOT_ATTEMPTED, late)
+    lad.write_result(WRITE_NOT_ATTEMPTED, late + READ_TIMEOUT - timedelta(seconds=1))
+    assert (lad.state.rung, lad.state.state) == (4, RUNNING)
+
+
+@pytest.mark.parametrize("readback, reason", [(False, "readback_mismatch"), (None, "read_failed")])
+def test_sent_control_write_after_a_not_attempted_one_still_stops_at_once(readback, reason):
+    lad = started(1)
+    t = to_trial_end(lad)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t)
+    lad.write_result(readback, t + timedelta(minutes=1))
+    assert (lad.state.rung, lad.state.state, lad.state.stop_reason) == (4, STOPPED, reason)
+
+
+def test_control_write_wait_starts_again_after_a_retry_and_after_a_restart():
+    lad = started(1)
+    t = to_trial_end(lad)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t + READ_TIMEOUT)
+    assert lad.state.state == STOPPED
+    again = t + READ_TIMEOUT + timedelta(minutes=5)
+    lad.retry(again)
+    assert (lad.state.rung, lad.state.state) == (4, RUNNING)
+    lad.write_result(WRITE_NOT_ATTEMPTED, again + timedelta(minutes=1))
+    assert lad.state.state == RUNNING                      # nowe podejście — limit od nowa
+    back = Ladder.from_record(json.loads(json.dumps(lad.to_record())), P)
+    back.consent(True, again)
+    back.write_result(WRITE_NOT_ATTEMPTED, again + READ_TIMEOUT + timedelta(minutes=1))
+    assert back.state.state == RUNNING                     # limit żyje tylko w pamięci
+
+
+def test_not_attempted_outside_the_control_write_rung_changes_nothing():
+    lad = started(1)
+    before = lad.to_record()
+    lad.write_result(WRITE_NOT_ATTEMPTED, T0 + timedelta(hours=1))
+    assert lad.to_record() == before
 
 
 @pytest.mark.parametrize("samples", [
