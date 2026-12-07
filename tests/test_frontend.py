@@ -165,3 +165,14 @@ def test_js_parses_when_node_available():
     if node is None:
         return
     assert subprocess.run([node, "--check", str(JS)], capture_output=True).returncode == 0
+
+
+def test_card_currency_with_markup_never_reaches_html():
+    # waluta z sensora to tylko napis do 8 znaków — nie wolno jej wstawić do HTML-a bez walidacji
+    assert _card_js("jednostkaCeny('<b>x</b>','zł/kWh')") == "zł/kWh"
+    assert _card_js("jednostkaCeny('EUR1','zł/kWh')") == "zł/kWh"
+    assert _card_js("jednostkaCeny('eur','zł/kWh')") == "eur/kWh"
+    attrs = json.dumps({"currency": "<b>x</b>", "valid_until": None})
+    slots = json.dumps([{"now": True, "buy_price": 0.3, "display_kind": "SELF_CONSUME"}])
+    stopka = _card_js(f"VolcastPlanCard.prototype._stopka.call({{_hass:{{language:'en'}},_t:VolcastPlanCard.prototype._t,_cena:VolcastPlanCard.prototype._cena,_etykietaCeny:VolcastPlanCard.prototype._etykietaCeny}},{attrs},{slots})")
+    assert "<b>x" not in stopka and "PLN/kWh" in stopka

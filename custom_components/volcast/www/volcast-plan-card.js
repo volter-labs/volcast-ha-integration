@@ -201,10 +201,11 @@ const cenaSlotu = (s) => {
 };
 
 /** Jednostka ceny: waluta konta z sensora; PLN i brak waluty zostają przy napisie
- *  ze słownika (polski „zł/kWh" bez zmian). */
+ *  ze słownika (polski „zł/kWh" bez zmian). Waluta z sensora to dowolny napis do
+ *  8 znaków, więc przyjmujemy tylko 2–8 liter — inaczej wraca napis ze słownika. */
 const jednostkaCeny = (waluta, napisSlownika) => {
   const w = typeof waluta === 'string' ? waluta.trim() : '';
-  return w && w.toUpperCase() !== 'PLN' ? w + '/kWh' : napisSlownika;
+  return /^[A-Za-z]{2,8}$/.test(w) && w.toUpperCase() !== 'PLN' ? w + '/kWh' : napisSlownika;
 };
 
 const opisKategorii = (s) => {
@@ -629,8 +630,8 @@ class VolcastPlanCard extends HTMLElement {
     const c = cenaSlotu(biezacy);
     const cena = this._cena(c ? c.cena : null, a.currency);
     return '<div class="stopka">'
-      + '<span>' + this._etykietaCeny(c) + ' <b>' + cena + '</b></span>'
-      + '<span>' + this._t('plan_until') + ' <b>' + doKiedy + '</b></span>'
+      + '<span>' + esc(this._etykietaCeny(c)) + ' <b>' + esc(cena) + '</b></span>'
+      + '<span>' + esc(this._t('plan_until')) + ' <b>' + esc(doKiedy) + '</b></span>'
       + '</div>';
   }
 
