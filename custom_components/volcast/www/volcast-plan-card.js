@@ -54,6 +54,8 @@ const I18N = {
     soc_forecast: 'Prognoza SoC',
     soc_forecast_hint: 'Prognoza (przed: godziny minione)',
     price_this_hour: 'Cena tej godziny',
+    price_buy: 'Cena zakupu',
+    price_sell: 'Cena sprzedaży',
     plan_until: 'Plan do',
     power_unset: 'moc niezadana',
     plan_target: 'cel planu',
@@ -85,6 +87,8 @@ const I18N = {
     soc_forecast: 'SoC forecast',
     soc_forecast_hint: 'Forecast (before: past hours)',
     price_this_hour: 'This hour price',
+    price_buy: 'Buy price',
+    price_sell: 'Sell price',
     plan_until: 'Plan until',
     power_unset: 'power not set',
     plan_target: 'plan target',
@@ -176,6 +180,31 @@ const kategoriaZKierunku = (s) => {
       ? 'BATTERY_DISCHARGE_SELL' : 'BATTERY_DISCHARGE_SELF';
   }
   return s.action === 'idle' ? 'IDLE' : 'SELF_CONSUME';
+};
+
+/** Cena istotna dla właściciela w danym slocie.
+ *
+ *  `s.price` z sensora to cena AKCJI (zakup tylko przy ładowaniu z sieci, w każdym
+ *  innym trybie — sprzedaż), więc nie jest „ceną tej godziny". Zamiast niej:
+ *  godziny, w których energia jest sprzedawana (eksport PV, rozładowanie na
+ *  sprzedaż), pokazują cenę sprzedaży; wszystkie pozostałe (import, ładowanie,
+ *  autokonsumpcja, spoczynek) — cenę zakupu. Gdy slot nie ma jawnej ceny po tej
+ *  stronie (starszy kontrakt serwera, plan zapasowy), wracamy do `s.price`
+ *  bez przypisywania jej strony (`strona: null`). */
+const KATEGORIE_SPRZEDAZY = Object.freeze(['EXPORT_PV', 'BATTERY_DISCHARGE_SELL']);
+const cenaSlotu = (s) => {
+  if (!s) return null;
+  const sprzedaz = KATEGORIE_SPRZEDAZY.includes(kategoria(s));
+  const jawna = sprzedaz ? s.sell_price : s.buy_price;
+  if (jawna != null) return { cena: jawna, strona: sprzedaz ? 'sell' : 'buy' };
+  return s.price != null ? { cena: s.price, strona: null } : null;
+};
+
+/** Jednostka ceny: waluta konta z sensora; PLN i brak waluty zostają przy napisie
+ *  ze słownika (polski „zł/kWh" bez zmian). */
+const jednostkaCeny = (waluta, napisSlownika) => {
+  const w = typeof waluta === 'string' ? waluta.trim() : '';
+  return w && w.toUpperCase() !== 'PLN' ? w + '/kWh' : napisSlownika;
 };
 
 const opisKategorii = (s) => {
@@ -296,7 +325,7 @@ class VolcastPlanCard extends HTMLElement {
       this._naglowek(st, a)
       + this._teraz(enc, soc)
       + (slots.length
-        ? this._wykres(slots, soc, Number(a.battery_capacity_kwh) || 10)
+        ? this._wykres(slots, soc, Number(a.battery_capacity_kwh) || 10, a.currency)
         : '<div class="pusto">' + this._t('no_plan') + '</div>')
       + (slots.length ? this._legenda(slots) : '')
       + this._stopka(a, slots));
@@ -401,7 +430,7 @@ class VolcastPlanCard extends HTMLElement {
     return out;
   }
 
-  _wykres(slots, socTeraz, pojemnosc) {
+  _wykres(slots, socTeraz, pojemnosc, waluta) {
     const n = slots.length;
     const W = n * KOL_W;
     const H = WYS_SLUP + WYS_SOC + MARGINES;
@@ -463,7 +492,7 @@ class VolcastPlanCard extends HTMLElement {
           + String(godzina(s.to)).padStart(2, '0') + ':00',
         t(cfg.klucz),
         s.power_w != null ? moc(s.power_w) : t('power_unset'),
-        s.price != null ? this._cena(s.price) : null,
+        this._cenaSlotu(s, waluta),
         // Prognoza SoC na tę godzinę — to, po co ta krzywa w ogóle jest.
         // Bieżąca godzina startuje od pomiaru, nie od projekcji; mówimy to wprost,
         // bo inaczej wartość wyglądałaby na wyliczoną dla pełnej godziny.
@@ -567,13 +596,25 @@ class VolcastPlanCard extends HTMLElement {
       + '<span class="poz"><i class="kreski"></i>' + this._t('soc_forecast_hint') + '</span></div>';
   }
 
-  /** Cena sformatowana wg języka karty — separator dziesiętny i jednostka. */
-  _cena(v) {
+  /** Cena sformatowana wg języka karty — separator dziesiętny i jednostka (waluta konta). */
+  _cena(v, waluta) {
     if (v == null) return '—';
     const lang = jezyk(this._hass);
+    // Do 3 miejsc, bo ceny taryf bywają 3-cyfrowe (0,328; 0,0765) — dwa miejsca zaokrągliłyby je mylnie.
     const liczba = Number(v).toLocaleString(lang === 'pl' ? 'pl-PL' : 'en-GB',
-      { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    return liczba + ' ' + this._t('price_unit');
+      { minimumFractionDigits: 2, maximumFractionDigits: 3 });
+    return liczba + ' ' + jednostkaCeny(waluta, this._t('price_unit'));
+  }
+
+  /** Etykieta ceny slotu: zakup/sprzedaż, a bez jawnej strony — dotychczasowy napis. */
+  _etykietaCeny(c) {
+    return this._t(c && c.strona ? 'price_' + c.strona : 'price_this_hour');
+  }
+
+  /** Cena slotu do tooltipu wiersza: „<etykieta> <cena>" albo null bez ceny. */
+  _cenaSlotu(s, waluta) {
+    const c = cenaSlotu(s);
+    return c ? this._etykietaCeny(c) + ' ' + this._cena(c.cena, waluta) : null;
   }
 
   _stopka(a, slots) {
@@ -585,9 +626,10 @@ class VolcastPlanCard extends HTMLElement {
     // Sensor nie ma ceny na najwyższym poziomie atrybutów — karta liczy ją z bieżącego
     // slotu planu, tak jak każde inne pole slotu.
     const biezacy = (slots || []).find((s) => s && s.now);
-    const cena = this._cena(biezacy ? biezacy.price : null);
+    const c = cenaSlotu(biezacy);
+    const cena = this._cena(c ? c.cena : null, a.currency);
     return '<div class="stopka">'
-      + '<span>' + this._t('price_this_hour') + ' <b>' + cena + '</b></span>'
+      + '<span>' + this._etykietaCeny(c) + ' <b>' + cena + '</b></span>'
       + '<span>' + this._t('plan_until') + ' <b>' + doKiedy + '</b></span>'
       + '</div>';
   }

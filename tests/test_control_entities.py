@@ -693,3 +693,15 @@ def test_plan_sensor_reports_fetch_time_and_stale_flag(monkeypatch):
 def test_plan_sensor_without_fetch_time():
     a = VolcastPlanSensor(SimpleNamespace(entry_id="e1", options={}), _rt()).extra_state_attributes
     assert a["plan_fetched_at"] is None and a["plan_stale"] is True
+
+
+def test_plan_sensor_exposes_account_price_currency_for_the_card():
+    from custom_components.volcast.core.account_prices import parse_prices
+    entry = SimpleNamespace(entry_id="e1", options={})
+    rt = _rt()
+    assert VolcastPlanSensor(entry, rt).extra_state_attributes["currency"] is None          # brak fetchera / cen
+    block = {"currency": "EUR", "interval_min": 60, "today": [{"start": "2026-09-23T00:00:00Z", "buy": 0.328, "sell": 0.0765}]}
+    rt.fetcher = SimpleNamespace(prices=parse_prices(block))
+    assert VolcastPlanSensor(entry, rt).extra_state_attributes["currency"] == "EUR"
+    rt.fetcher = SimpleNamespace(prices=None)
+    assert VolcastPlanSensor(entry, rt).extra_state_attributes["currency"] is None

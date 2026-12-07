@@ -1,11 +1,14 @@
 """Testy karty planu i panelu bocznego (rejestracja plików statycznych, zasobów Lovelace)."""
 import asyncio
+import json
 import re
 import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from custom_components.volcast import frontend as fe
 
@@ -111,7 +114,50 @@ def test_js_defines_elements_and_uses_new_attribute_names():
 
 def test_footer_price_comes_from_the_current_slot_not_a_top_level_attribute():
     text = JS.read_text(encoding="utf-8")
-    assert "biezacy ? biezacy.price : null" in text
+    assert "cenaSlotu(biezacy)" in text
+
+
+def _card_js(expr: str):
+    """Wynik wyrażenia JS liczonego w kontekście pliku karty (węzeł z atrapami przeglądarki); bez toolchainu JS."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node niedostępny")
+    script = (
+        "const vm=require('vm'),fs=require('fs');"
+        "const ctx={customElements:{get(){return true},define(){}},window:{},document:{},HTMLElement:class{}};"
+        f"const src=fs.readFileSync({json.dumps(str(JS))},'utf8');"
+        f"process.stdout.write(JSON.stringify(vm.runInNewContext(src+'\\n;('+{json.dumps(expr)}+')',ctx)));")
+    out = subprocess.run([node, "-e", script], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+_SLOT = {"buy_price": 0.328, "sell_price": 0.0765, "price": 0.0765, "action": "idle", "plan_mode": "SELF_CONSUME"}
+
+
+@pytest.mark.parametrize("kind,side,value", [
+    ("SELF_CONSUME", "buy", 0.328), ("GRID_IMPORT", "buy", 0.328), ("CHARGE_FROM_GRID", "buy", 0.328),
+    ("CHARGE_FROM_PV", "buy", 0.328), ("BATTERY_DISCHARGE_SELF", "buy", 0.328), ("IDLE", "buy", 0.328),
+    ("EXPORT_PV", "sell", 0.0765), ("BATTERY_DISCHARGE_SELL", "sell", 0.0765)])
+def test_card_slot_price_follows_slot_kind(kind, side, value):
+    slot = {**_SLOT, "display_kind": kind}
+    assert _card_js(f"cenaSlotu({json.dumps(slot)})") == {"cena": value, "strona": side}
+
+
+def test_card_slot_price_falls_back_to_action_price_without_explicit_prices():
+    slot = {"price": 0.61, "buy_price": None, "sell_price": None, "action": "idle", "plan_mode": "SELF_CONSUME"}
+    assert _card_js(f"cenaSlotu({json.dumps(slot)})") == {"cena": 0.61, "strona": None}
+    assert _card_js("cenaSlotu({buy_price:null,sell_price:null,price:null,action:'idle'})") is None
+    # brak ceny po właściwej stronie, ale jest po drugiej: nie pokazujemy cudzej ceny jako tej strony
+    only_sell = {"buy_price": None, "sell_price": 0.07, "price": 0.07, "display_kind": "SELF_CONSUME"}
+    assert _card_js(f"cenaSlotu({json.dumps(only_sell)})") == {"cena": 0.07, "strona": None}
+
+
+def test_card_price_unit_uses_account_currency():
+    assert _card_js("jednostkaCeny('EUR','zł/kWh')") == "EUR/kWh"
+    assert _card_js("jednostkaCeny('PLN','zł/kWh')") == "zł/kWh"     # polski zapis PLN bez zmian
+    assert _card_js("jednostkaCeny(null,'PLN/kWh')") == "PLN/kWh"    # brak waluty: dotychczasowy napis
+    assert _card_js("jednostkaCeny('  ','PLN/kWh')") == "PLN/kWh"
 
 
 def test_js_parses_when_node_available():

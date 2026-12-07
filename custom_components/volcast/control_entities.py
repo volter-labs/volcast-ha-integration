@@ -207,6 +207,8 @@ class VolcastPlanSensor(_ControlEntity, SensorEntity):
             "entities": {k: manual.get(key) or mapped.get(key) for k, key in _CARD_ENTITIES.items()},
             "battery_capacity_kwh": self._entry.options.get(OPT_BATTERY_CAPACITY_KWH),
             "tou_preview": ex.tou_preview,
+            # Waluta cen konta (z bloku cen planu) — karta podpisuje nią ceny slotów; brak cen = None.
+            "currency": getattr(getattr(getattr(self._rt, "fetcher", None), "prices", None), "currency", None),
         }
 
 
