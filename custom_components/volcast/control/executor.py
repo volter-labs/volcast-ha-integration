@@ -2998,7 +2998,7 @@ class VolcastExecutor:
                 # z definicji) — odczyt „po zapisie” liczony z wieku telemetrii nic tu nie dodaje.
                 if self._state.tou_snapshot is None:
                     self._snapshot_lost()
-                await self._restore_tou(rd, refresh=tou_refresh)
+                await self._restore_tou(rd, tou_refresh=tou_refresh)
                 return
             fresh = await self._fresh_direct_reading(rd)
             if fresh is None:
@@ -3116,9 +3116,9 @@ class VolcastExecutor:
                             "another integration uses it")
             await conn.async_stop()
 
-    async def _restore_tou(self, rd: Reading, *, refresh: TouRefresh = TOU_REFRESH_DEFAULT) -> None:
+    async def _restore_tou(self, rd: Reading, *, tou_refresh: TouRefresh = TOU_REFRESH_DEFAULT) -> None:
         """Utrata prawa w trybie okien czasowych: programy i włącznik właściciela z migawki."""
-        report = await self._run_tou_restore(rd, refresh=refresh)
+        report = await self._run_tou_restore(rd, refresh=tou_refresh)
         if report is None or not self._tou_restore_complete(report):
             failed = () if report is None else tuple(dict.fromkeys([*report.failed, *report.held,
                                                                      *report.unsupported]))
