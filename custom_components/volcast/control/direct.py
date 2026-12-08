@@ -914,15 +914,20 @@ class DirectConnection:
         try:
             if self._stopped or self.client is None:
                 return None
+            started, sent = self._clock(), getattr(transport, "refreshes_sent", 0)
             results = await asyncio.gather(
                 *(read_fresh(addr, n, max_age_s=max_age_s, timeout_s=timeout_s)
                   for addr, n in runs), return_exceptions=True)
+            # do oceny progu wieku na instalacji: ile czujników, o ile proszono, ile trwało (same liczby)
+            sensors, took = sum(n for _addr, n in runs), self._clock() - started
+            sent = getattr(transport, "refreshes_sent", 0) - sent
             failed = [r for r in results if isinstance(r, BaseException)]
             if failed:
                 for err in failed:
                     if isinstance(err, asyncio.CancelledError):
                         raise err
-                _LOGGER.debug("Volcast direct program refresh failed: %s", type(failed[0]).__name__)
+                _LOGGER.debug("Volcast direct program refresh failed: %s (%d sensors, %d asked, %.1f s)",
+                              type(failed[0]).__name__, sensors, sent, took)
                 return None
             before = self.reading
             if self._stopped:
@@ -937,9 +942,11 @@ class DirectConnection:
                 return None
             age = self._clock() - oldest if oldest is not None else None
             if age is None or not age <= TOU_DECISION_MAX_AGE_S:
-                _LOGGER.debug("Volcast direct program words too old for a decision (%s s)",
-                              "?" if age is None else round(age))
+                _LOGGER.debug("Volcast direct program words too old for a decision (%s s; %d sensors, %d asked, "
+                              "refresh %.1f s)", "?" if age is None else round(age), sensors, sent, took)
                 return None
+            _LOGGER.debug("Volcast direct program refresh: %d sensors, %d asked, %.1f s; oldest read %.1f s "
+                          "before the decision", sensors, sent, took, age)
             return reading
         finally:
             self._poll_lock.release()

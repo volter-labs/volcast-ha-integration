@@ -142,3 +142,90 @@ async def test_real_sensors_carry_the_queue_flag_the_proof_needs(hass: HomeAssis
     assert not read_proof_unavailable(hass, ids.values())
     assert all(update_queue_flag(hass.data["sensor"].get_entity(eid)) is False for eid in ids.values())
     await hass.async_block_till_done()
+
+
+async def test_foreign_request_in_the_same_loop_turn(hass: HomeAssistant, real_sensors):
+    """Cudze `update_entity` wywołane w tym samym obiegu pętli tuż PRZED naszą prośbą: jego zdarzenie jest sprzed
+    naszej prośby (nie „skaża” jej), a HA nie ustawił jeszcze flagi kolejki, więc prosimy. HA wykonuje potem
+    najpierw cudze odpytanie, a nasze wywołanie tylko przepisuje stary stan. Dowodu nie ma, bo w chwili końca
+    naszej prośby czujnik nadal stoi w kolejce."""
+    bus, gate, ids, t = await _stalled(hass, real_sensors, {172: 0})
+    assert await t.read_fresh(172, 1, max_age_s=10, timeout_s=5) == [0]
+    entity = hass.data["sensor"].get_entity(ids[172])
+    bus.bank[172] = 7
+    gate.clear()
+    await asyncio.sleep(0.4)                                # dowód pierwszego odczytu jest już za stary
+    reads, proof = len(bus.reads), t.refreshed_at_mono([172])
+
+    # bez `await` między nimi: ten sam obieg pętli
+    foreign = hass.async_create_task(hass.services.async_call(
+        "homeassistant", "update_entity", {"entity_id": [ids[172]]}, blocking=True))
+    assert entity._update_staged is False                   # HA jeszcze nie wstawił cudzej prośby do kolejki
+    assert t._refresh([172], {}) is True                    # to, co odczyt robi najpierw — więc prosimy
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(172, 1, max_age_s=0.2, timeout_s=0.6)     # prośba wyżej mieści się w progu wieku
+    assert len(bus.reads) == reads and t.refreshed_at_mono([172]) == proof     # żadnego nowego dowodu
+    gate.set()
+    await foreign
+    await hass.async_block_till_done()
+
+
+class _Boom(RuntimeError):
+    """Nie `ModbusException`: hub HA tego nie łapie, odpytanie encji kończy się wyjątkiem (HA go loguje)."""
+
+
+@pytest.mark.parametrize("forced_update_fails", [
+    False,
+    pytest.param(True, marks=pytest.mark.xfail(strict=True, reason=(
+        "known limit: our forced update fails inside Home Assistant (the exception is swallowed there) while "
+        "the sensor's own poll, already in its bus transaction, writes its state after our request"))),
+])
+async def test_own_poll_in_its_transaction_when_we_ask(hass: HomeAssistant, real_sensors, forced_update_fails):
+    """Granica dowodu. Własne odpytanie czujnika jest w transakcji huba, gdy wychodzi nasza prośba (hub: zamek,
+    odczyt, przerwa między ramkami, zwrot). Normalnie nasza prośba robi WŁASNY odczyt po nim — słowo jest świeże.
+    Znane ograniczenie (podwójna awaria, `xfail`): gdy nasze wymuszone odpytanie kończy się w HA wyjątkiem, stan
+    zapisany przez własne odpytanie po naszej prośbie przechodzi jako odczytany, choć próbka jest sprzed prośby
+    (o najwyżej przerwę między ramkami i jedną transakcję)."""
+    from types import SimpleNamespace
+
+    bus = _Bus({172: 0})
+    lock = asyncio.Lock()
+    calls: list[str] = []
+    fail_next = [False]
+
+    async def call(unit, address, count, input_type):
+        async with lock:
+            if fail_next[0]:
+                fail_next[0] = False
+                calls.append("raised")
+                raise _Boom("bus layer blew up")
+            word = bus.bank[address]                        # próbka z magistrali — teraz
+            calls.append(f"read {word}")
+            bus.reads.append(address)
+            await asyncio.sleep(0.3)                        # przerwa między ramkami, zamek nadal trzymany
+            return SimpleNamespace(registers=[word])
+    bus.async_pb_call = call
+
+    ids, t = await real_sensors(bus, [172])
+    await _poll_once(hass, bus)
+    assert await t.read_fresh(172, 1, max_age_s=10, timeout_s=5) == [0]
+    entity = hass.data["sensor"].get_entity(ids[172])
+    calls.clear()
+
+    # odpytanie z `scan_interval` (jego licznik właśnie wystrzelił): próbka 0 — teraz. Bez planowania kolejnych
+    # odpytań: dwa odczyty naraz zostawiłyby w HA dwa liczniki, a test sprząta tylko jeden.
+    entity._scan_interval = 0
+    own = asyncio.create_task(entity.async_local_update(cancel_pending_update=True))
+    await asyncio.sleep(0.1)
+    bus.bank[172] = 9                                       # właściciel zmienia rejestr na falowniku
+    await asyncio.sleep(0.05)
+    fail_next[0] = forced_update_fails                      # nasze wymuszone odpytanie to następna transakcja
+    try:
+        got = await t.read_fresh(172, 1, max_age_s=0, timeout_s=3)
+    except RequestTimeout:
+        got = None
+    await own
+    await hass.async_block_till_done()
+    if not forced_update_fails:
+        assert got == [9] and calls == ["read 0", "read 9"]         # nasza prośba zrobiła własny odczyt
+    assert got != [0]                                               # nigdy słowo sprzed prośby

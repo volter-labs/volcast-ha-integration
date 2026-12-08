@@ -78,11 +78,13 @@ zapisany po bazie; nadal nieżywy w terminie → `RegisterNotLive` (bez licznika
 bez wartości (`unavailable` po błędzie odpytania, `unknown`) tak samo, z prośbą najwyżej raz na
 `FRESH_NO_VALUE_REFRESH_S` na czujnik (wcześniej — `MissingRegister` od razu); nadal bez wartości w terminie →
 `MissingRegister`. Czekanie do terminu jest dla czujnika, którego prośba jeszcze trwa albo stoi w kolejce HA;
-czujnik, który w tym wywołaniu nie może już dostać dowodu (prośba skończona, a on nadal nieżywy albo bez
-wartości; wyczerpane `REFRESH_TRIES`; flaga kolejki HA nie do odczytania), kończy wywołanie od razu tym samym
-błędem — wołający trzyma w tym czasie zamki. Wymaganie i termin żyją tylko w tym wywołaniu; dowody i prośby w
-toku są wspólne dla wszystkich odczytów transportu (tożsamość, blok programów, odczyt przed zapisem, odczyt
-zwrotny).
+czujnik, który w tym wywołaniu nie może już dostać dowodu, kończy wywołanie od razu — wołający trzyma w tym
+czasie zamki: prośba skończona, a on nadal nieżywy albo bez wartości → ten sam błąd co w terminie; czujnik
+z wartością po wyczerpaniu `REFRESH_TRIES` albo bez czytelnej flagi kolejki HA → `RegisterUnproven`. Tylko
+upłynięcie terminu liczy się jak przekroczenie czasu łącza (`stats.timeouts`); `RegisterUnproven` nie — hub
+odpowiadał, więc nie rusza to potwierdzonej tożsamości. Wymaganie i termin żyją tylko w tym wywołaniu; dowody
+i prośby w toku są wspólne dla wszystkich odczytów transportu (tożsamość, blok programów, odczyt przed zapisem,
+odczyt zwrotny).
 
 WARUNEK mapy: wyłącznie czujniki bazowe platformy `modbus` (`sensor.*`), jeden na rejestr, które same
 czytają swój rejestr przez hub. Czujniki `slave_count`/`virtual_count` (`SlaveSensor`, encja koordynatora)
@@ -218,6 +220,15 @@ class RegisterNotLive(MissingRegister):
 
     def __init__(self, addrs: Sequence[int]) -> None:
         super().__init__(addrs, "register sensors not polled since start: " + _fmt(tuple(addrs)))
+
+
+class RegisterUnproven(MissingRegister):
+    """Czujnik z wartością, dla którego to wywołanie nie może już dostać dowodu odczytu magistrali: jego prośby
+    kończyły się bez dowodu aż do limitu (np. cudze `update_entity` w trakcie każdej z nich) albo HA nie pokazuje
+    flagi kolejki odpytań. To nie przekroczenie czasu łącza (hub odpowiadał) — bez liczników łącza."""
+
+    def __init__(self, addrs: Sequence[int]) -> None:
+        super().__init__(addrs, "register sensors could not be proven read from the bus: " + _fmt(tuple(addrs)))
 
 
 class RegisterValueError(TransportError):
@@ -602,6 +613,7 @@ class HaModbusTransport:
         self._seq = 0
         self._flights: dict[str, _Flight] = {}
         self._flag_warned = False               # ostrzeżenie o nieczytelnej fladze kolejki HA — raz
+        self.refreshes_sent = 0                 # ile próśb o odpytanie wysłaliśmy (diagnostyka czasu odświeżenia)
         self._proofs: dict[str, _Proof] = {}
         # encja → chwila ostatniej prośby o odpytanie (zegar monotoniczny, UTC) — próg `FRESH_NO_VALUE_REFRESH_S`
         # wspólny dla zwykłego i świeżego odczytu
@@ -701,16 +713,12 @@ class HaModbusTransport:
                 self.last_read_at_mono = self.image_at_mono(addrs)
                 self.stats.consecutive_timeouts = 0
                 return words
+            # Każda ścieżka przez ten obieg kończy się zwrotem, wyjątkiem albo `await` — pętla nie może kręcić
+            # się bez oddania pętli zdarzeń HA.
             now = self._clock()
-            # termin albo czujnik, który w tym wywołaniu już nie może dać świeżego słowa (`_hopeless`; nie przy
-            # pierwszym obiegu — prośby jeszcze nie wyszły): nie trzymamy wołającego (i jego zamków) do terminu
-            if now >= deadline or (refresh_asked and self._hopeless(stale, asked, final=(*cold, *valueless))):
-                # brak wartości / czujnik nieżywy — klasy błędów zwykłego odczytu, nie przekroczenie czasu łącza
-                if valueless:
-                    raise MissingRegister(valueless)
-                if cold:
-                    raise RegisterNotLive(cold)        # czujnik bez odczytu magistrali od startu — nie łącze
-                self.stats.timeouts += 1
+            if now >= deadline:
+                self._no_word(valueless, cold)
+                self.stats.timeouts += 1               # hub nie zdążył z odczytem — to liczy się jak łącze
                 self.stats.consecutive_timeouts += 1
                 raise RequestTimeout("register sensors not refreshed in time")
             if not refresh_asked:
@@ -723,14 +731,28 @@ class HaModbusTransport:
                 # czujnik nieżywy z niedawną prośbą: bez drugiej — czekamy na jej skutek do terminu
                 ask = [a for a in stale if a not in held]
                 await self._ask(ask, now, asked)
+                await asyncio.sleep(0)         # także gdy nic nie wyszło: obieg bez `await` nie istnieje
                 continue                       # odświeżenie mogło już dojść — sprawdź przed czekaniem
             # czujnik z wartością bez prośby w toku (czekał na wcześniejszą — sprzed progu albo zapisu — albo jego
             # prośba skończyła się bez dowodu): kolejna; nieżywe i bez wartości — tylko ta z góry (próg
             # `FRESH_NO_VALUE_REFRESH_S`)
             self._refresh([a for a in stale if a not in cold and a not in valueless], asked)
-            if self._hopeless(stale, asked, final=(*cold, *valueless)):
-                continue                       # bez czekania — obieg wyżej kończy wywołanie właściwym błędem
+            hopeless = self._hopeless(stale, asked, final=(*cold, *valueless))
+            if hopeless:
+                # czujnik, który w tym wywołaniu już nie da świeżego słowa: koniec od razu, nie trzymamy
+                # wołającego (i jego zamków) do terminu. Hub odpowiadał — to nie przekroczenie czasu łącza.
+                self._no_word(valueless, cold)
+                raise RegisterUnproven(hopeless)
             await self._sleep(min(self.cfg.readback_poll_s, deadline - now))
+
+    @staticmethod
+    def _no_word(valueless: list[int], cold: list[int]) -> None:
+        """Koniec świeżego odczytu bez słowa: brak wartości / czujnik nieżywy to klasy błędów zwykłego odczytu,
+        nie przekroczenie czasu łącza. Bez takich adresów — nic (wołający rozstrzyga dalej)."""
+        if valueless:
+            raise MissingRegister(valueless)
+        if cold:
+            raise RegisterNotLive(cold)                # czujnik bez odczytu magistrali od startu — nie łącze
 
     def _holding_range(self, addr: int, count: int, fc: int, unit: int | None) -> range:
         if not _int(addr) or not _int(count) or count < 1 or addr < 0 or addr + count > _U16_MAX + 1:
@@ -934,6 +956,7 @@ class HaModbusTransport:
                 continue                       # cudza prośba w kolejce HA albo stan nieznany — czekamy
             flight = _Flight(entity, {"entity_id": [eid]}, self._tick(), now, self._utcnow())
             self._flights[eid] = flight
+            self.refreshes_sent += 1
             asked[eid] = asked.get(eid, 0) + 1
             self._start(self._fly(eid, flight), REFRESH_TASK_NAME)
             issued = True
@@ -965,20 +988,20 @@ class HaModbusTransport:
             return
         self._proofs[eid] = _Proof(entity, flight.seq, flight.asked_mono, self._clock())
 
-    def _hopeless(self, addrs: Iterable[int], asked: dict[str, int], *, final: Iterable[int] = ()) -> bool:
-        """Czy któryś z adresów nie może już w tym wywołaniu dostać dowodu odczytu: nie ma naszej prośby w toku,
+    def _hopeless(self, addrs: Iterable[int], asked: dict[str, int], *, final: Iterable[int] = ()) -> list[int]:
+        """Adresy, które nie mogą już w tym wywołaniu dostać dowodu odczytu: nie ma naszej prośby w toku,
         HA nie trzyma dla niego odpytania w kolejce (albo flagi kolejki nie da się odczytać — wtedy nie prosimy
         wcale), a to wywołanie nie poprosi więcej — wyczerpało `REFRESH_TRIES` albo adres jest z `final`
         (nieżywy, bez wartości: jedna prośba z góry). Zostaje mu tylko własne odpytywanie huba, które dowodem
         nie jest."""
-        final = set(final)
+        final, out = set(final), []
         for a in addrs:
             eid = self._registers.get(a)
             if eid is None or eid in self._flights or self._staged(self._entity(eid)) is True:
                 continue
             if a in final or asked.get(eid, 0) >= REFRESH_TRIES or self._staged(self._entity(eid)) is None:
-                return True
-        return False
+                out.append(a)
+        return out
 
     def _proof(self, eid: str | None, *, since_mono: float | None = None,
                after_seq: int | None = None) -> _Proof | None:

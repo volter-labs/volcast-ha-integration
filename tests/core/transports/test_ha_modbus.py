@@ -1443,9 +1443,15 @@ async def test_one_read_call_asks_for_a_sensor_a_bounded_number_of_times(inv, cl
         return None
     inv.hass.services.handlers[("homeassistant", "update_entity")] = no_read
     t = _transport(inv, clock)
-    with pytest.raises(RequestTimeout):
+    with pytest.raises(mod.RegisterUnproven):
         await t.read_fresh(146, 1, max_age_s=0, timeout_s=30)
     assert _ours(inv, 146) == mod.REFRESH_TRIES
+    # obrona w głębi: sama prośba też pilnuje limitu wywołania
+    asked = {inv.entities[146]: mod.REFRESH_TRIES}
+    assert t._refresh([146], asked) is False and _ours(inv, 146) == mod.REFRESH_TRIES
+    assert t._refresh([146], {}) is True
+    await asyncio.sleep(0)
+    assert _ours(inv, 146) == mod.REFRESH_TRIES + 1
 
 
 # ── czujnik, który w tym wywołaniu nie może już dać świeżego słowa: koniec bez czekania do terminu ──
@@ -1484,3 +1490,170 @@ async def test_sensor_waiting_in_the_hub_queue_still_gets_the_whole_wait(inv, cl
     with pytest.raises(RequestTimeout):
         await t.read_fresh(146, 1, max_age_s=0, timeout_s=30)
     assert 30.0 <= clock.now - start < 31.0
+
+
+# ── warunki dowodu w chwili końca prośby i koniec odczytu, który nie jest błędem łącza ──
+
+
+def _foreign_event(inv, service_data) -> None:
+    """Zdarzenie `call_service` cudzego `homeassistant.update_entity` (bez wykonania usługi)."""
+    event = SimpleNamespace(data={"domain": "homeassistant", "service": "update_entity",
+                                  "service_data": service_data})
+    for et, cb, flt in list(inv.hass.bus.listeners):
+        if et == "call_service" and (flt is None or flt(event.data)):
+            cb(event)
+
+
+@pytest.mark.asyncio
+async def test_request_that_ends_while_the_sensor_is_still_queued_is_not_a_proof(inv, clock):
+    """Cudza prośba w tym samym obiegu pętli tuż przed naszą: HA nie ustawił jeszcze flagi kolejki, więc prosimy,
+    ale HA wykonuje najpierw cudze odpytanie, a nasze wywołanie tylko przepisuje stary stan i wraca. Zatrzymuje to
+    wyłącznie sprawdzenie „nie w kolejce w chwili końca”. Prawdziwe HA:
+    `tests_ha/test_ha_modbus_refresh_proof_real_ha.py::test_foreign_request_in_the_same_loop_turn`."""
+    t = _transport(inv, clock)
+    clock.advance(280.0)
+    inv.bank[146] = 0xAB
+    entity = inv.hass.data["sensor"].entities[inv.entities[146]]
+    task = asyncio.ensure_future(t.read_fresh(146, 1, max_age_s=0, timeout_s=5))
+    await asyncio.sleep(0)                          # nasza prośba wysłana (flaga była czysta), zadanie jeszcze stoi
+    entity._update_staged = True                    # HA: cudze odpytanie weszło do kolejki pierwsze
+    with pytest.raises(RequestTimeout):
+        await task
+    assert _ours(inv, 146) == 1 and t.refreshed_at_mono([146]) is None
+    assert inv.hass.states.get(inv.entities[146]).state == str(0xFE)       # stary stan, tylko nowy stempel
+    entity._update_staged = False
+    inv.refresh(146)
+    assert await t.read_fresh(146, 1, max_age_s=0, timeout_s=5) == [0xAB]
+
+
+@pytest.mark.asyncio
+async def test_request_that_ends_for_another_entity_object_is_not_a_proof(inv, clock):
+    """Przeładowanie `modbus` w trakcie prośby: koniec prośby dotyczy starego obiektu encji — nowy (z odtworzonym
+    stanem) nie dostaje dowodu odczytu."""
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False
+    task = asyncio.ensure_future(t.read_fresh(146, 1, max_age_s=0, timeout_s=5))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    inv.add_entity(inv.entities[146])               # nowy obiekt encji
+    inv.refresh(146)                                # stara prośba dochodzi do końca; stan świeżo stemplowany
+    with pytest.raises(TransportError):             # nowa encja jest dopiero bazą „żywości” — bez słowa
+        await task
+    assert t.refreshed_at_mono([146]) is None and t._proofs == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_data", [{"entity_id": 5}, {}, None, {"entity_id": [146]}])
+async def test_foreign_request_with_unreadable_targets_voids_every_request_in_flight(inv, clock, service_data):
+    """Nie wiadomo, których encji dotyczy cudze `update_entity` — żadna nasza prośba w toku nie jest dowodem."""
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False
+    task = asyncio.ensure_future(t.read_fresh(148, 2, max_age_s=0, timeout_s=5))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    _foreign_event(inv, service_data)
+    inv.refresh_on_request = True
+    inv.refresh(148)
+    inv.refresh(149)                                # obie pierwsze prośby dochodzą — obie nieważne
+    assert await task == [100, 200]
+    assert _ours(inv, 148) == 2 and _ours(inv, 149) == 2
+
+
+@pytest.mark.asyncio
+async def test_request_whose_service_call_fails_is_not_a_proof(inv, clock):
+    """Wywołanie usługi kończy się wyjątkiem, choć stan został po drodze zapisany: bez dowodu."""
+    from custom_components.volcast.core.transports import ha_modbus as mod
+
+    async def read_then_fail(data):
+        inv.refresh(146)
+        raise RuntimeError("update failed")
+    inv.hass.services.handlers[("homeassistant", "update_entity")] = read_then_fail
+    t = _transport(inv, clock)
+    with pytest.raises(mod.RegisterUnproven):
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=30)
+    assert t.refreshed_at_mono([146]) is None and _ours(inv, 146) == mod.REFRESH_TRIES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["tries_used_up", "no_queue_flag"])
+async def test_read_that_cannot_be_proven_is_not_counted_as_a_link_timeout(inv, clock, case):
+    """Hub odpowiadał — prośby kończyły się bez dowodu (cudze odświeżenia) albo nie ma flagi kolejki. To nie
+    przekroczenie czasu łącza: trzy takie bloki w jednej próbie nie mogą zdjąć potwierdzonej tożsamości."""
+    from custom_components.volcast.core.transports import ha_modbus as mod
+
+    if case == "tries_used_up":
+        async def no_proof(_data):
+            return None
+        inv.hass.services.handlers[("homeassistant", "update_entity")] = no_proof
+    else:
+        class Unknown:
+            _hub = object()
+        for a in (146, 148, 166):
+            inv.add_entity(inv.entities[a], entity=Unknown())
+    t = _transport(inv, clock)
+    for addr in (146, 148, 166):                    # trzy bloki jednej próby
+        with pytest.raises(mod.RegisterUnproven) as err:
+            await t.read_fresh(addr, 1, max_age_s=0, timeout_s=30)
+        assert not isinstance(err.value, RequestTimeout) and err.value.addrs == (addr,)
+    assert t.stats.timeouts == 0 and t.stats.consecutive_timeouts == 0
+
+
+@pytest.mark.asyncio
+async def test_read_at_its_deadline_is_still_a_link_timeout(inv, clock):
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False                  # hub nie zdążył
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=5)
+    assert t.stats.timeouts == 1 and t.stats.consecutive_timeouts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["served", "queued", "no_proof", "no_queue_flag", "queued_by_someone", "unknown",
+                                  "unavailable", "no_service"])
+async def test_fresh_read_loop_yields_on_every_pass(inv, clock, case, monkeypatch):
+    """Pętla świeżego odczytu nie może zrobić obiegu bez oddania pętli zdarzeń (obieg bez `await` zamraża HA).
+    Każdy obieg zaczyna się od `_scan`; między dwoma obiegami musi być `await` — liczymy jedno i drugie."""
+    from custom_components.volcast.core.transports import ha_modbus as mod
+
+    yields = []
+    real_sleep = asyncio.sleep
+
+    async def counted_sleep(delay, *a, **kw):
+        yields.append(delay)
+        return await real_sleep(delay, *a, **kw)
+    monkeypatch.setattr(mod.asyncio, "sleep", counted_sleep)
+    if case == "unknown":
+        _no_value(inv, clock, 146, "unknown")
+        t = _cold(inv, clock)
+    else:
+        t = _transport(inv, clock)
+    entity = inv.hass.data["sensor"].entities[inv.entities[146]]
+    if case == "queued":
+        inv.refresh_on_request = False
+    elif case == "no_proof":
+        async def no_proof(_data):
+            return None
+        inv.hass.services.handlers[("homeassistant", "update_entity")] = no_proof
+    elif case == "no_queue_flag":
+        class Unknown:
+            _hub = object()
+        inv.add_entity(inv.entities[146], entity=Unknown())
+    elif case == "queued_by_someone":
+        entity._update_staged = True
+    elif case == "unavailable":
+        inv.dead.add(146)
+        _no_value(inv, clock, 146, "unavailable")
+    elif case == "no_service":
+        del inv.hass.services.handlers[("homeassistant", "update_entity")]
+    scan, passes = t._scan, []
+
+    def counted_scan(*a, **kw):
+        passes.append(len(yields) + len(clock.sleeps))
+        assert len(passes) < 500, "fresh read loop is spinning"
+        return scan(*a, **kw)
+    t._scan = counted_scan
+    try:
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=10)
+    except TransportError:
+        pass
+    assert passes == sorted(set(passes)), "two passes without an await between them"
