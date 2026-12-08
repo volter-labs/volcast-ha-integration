@@ -1,11 +1,14 @@
 """Testy karty planu i panelu bocznego (rejestracja plików statycznych, zasobów Lovelace)."""
 import asyncio
+import json
 import re
 import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from custom_components.volcast import frontend as fe
 
@@ -111,7 +114,50 @@ def test_js_defines_elements_and_uses_new_attribute_names():
 
 def test_footer_price_comes_from_the_current_slot_not_a_top_level_attribute():
     text = JS.read_text(encoding="utf-8")
-    assert "biezacy ? biezacy.price : null" in text
+    assert "cenaSlotu(biezacy)" in text
+
+
+def _card_js(expr: str):
+    """Wynik wyrażenia JS liczonego w kontekście pliku karty (węzeł z atrapami przeglądarki); bez toolchainu JS."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node niedostępny")
+    script = (
+        "const vm=require('vm'),fs=require('fs');"
+        "const ctx={customElements:{get(){return true},define(){}},window:{},document:{},HTMLElement:class{}};"
+        f"const src=fs.readFileSync({json.dumps(str(JS))},'utf8');"
+        f"process.stdout.write(JSON.stringify(vm.runInNewContext(src+'\\n;('+{json.dumps(expr)}+')',ctx)));")
+    out = subprocess.run([node, "-e", script], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+_SLOT = {"buy_price": 0.328, "sell_price": 0.0765, "price": 0.0765, "action": "idle", "plan_mode": "SELF_CONSUME"}
+
+
+@pytest.mark.parametrize("kind,side,value", [
+    ("SELF_CONSUME", "buy", 0.328), ("GRID_IMPORT", "buy", 0.328), ("CHARGE_FROM_GRID", "buy", 0.328),
+    ("CHARGE_FROM_PV", "buy", 0.328), ("BATTERY_DISCHARGE_SELF", "buy", 0.328), ("IDLE", "buy", 0.328),
+    ("EXPORT_PV", "sell", 0.0765), ("BATTERY_DISCHARGE_SELL", "sell", 0.0765)])
+def test_card_slot_price_follows_slot_kind(kind, side, value):
+    slot = {**_SLOT, "display_kind": kind}
+    assert _card_js(f"cenaSlotu({json.dumps(slot)})") == {"cena": value, "strona": side}
+
+
+def test_card_slot_price_falls_back_to_action_price_without_explicit_prices():
+    slot = {"price": 0.61, "buy_price": None, "sell_price": None, "action": "idle", "plan_mode": "SELF_CONSUME"}
+    assert _card_js(f"cenaSlotu({json.dumps(slot)})") == {"cena": 0.61, "strona": None}
+    assert _card_js("cenaSlotu({buy_price:null,sell_price:null,price:null,action:'idle'})") is None
+    # brak ceny po właściwej stronie, ale jest po drugiej: nie pokazujemy cudzej ceny jako tej strony
+    only_sell = {"buy_price": None, "sell_price": 0.07, "price": 0.07, "display_kind": "SELF_CONSUME"}
+    assert _card_js(f"cenaSlotu({json.dumps(only_sell)})") == {"cena": 0.07, "strona": None}
+
+
+def test_card_price_unit_uses_account_currency():
+    assert _card_js("jednostkaCeny('EUR','zł/kWh')") == "EUR/kWh"
+    assert _card_js("jednostkaCeny('PLN','zł/kWh')") == "zł/kWh"     # polski zapis PLN bez zmian
+    assert _card_js("jednostkaCeny(null,'PLN/kWh')") == "PLN/kWh"    # brak waluty: dotychczasowy napis
+    assert _card_js("jednostkaCeny('  ','PLN/kWh')") == "PLN/kWh"
 
 
 def test_js_parses_when_node_available():
@@ -119,3 +165,49 @@ def test_js_parses_when_node_available():
     if node is None:
         return
     assert subprocess.run([node, "--check", str(JS)], capture_output=True).returncode == 0
+
+
+def test_card_currency_with_markup_never_reaches_html():
+    # waluta z sensora to tylko napis do 8 znaków — nie wolno jej wstawić do HTML-a bez walidacji
+    assert _card_js("jednostkaCeny('<b>x</b>','zł/kWh')") == "zł/kWh"
+    assert _card_js("jednostkaCeny('EUR1','zł/kWh')") == "zł/kWh"
+    assert _card_js("jednostkaCeny('eur','zł/kWh')") == "eur/kWh"
+    attrs = json.dumps({"currency": "<b>x</b>", "valid_until": None})
+    slots = json.dumps([{"now": True, "buy_price": 0.3, "display_kind": "SELF_CONSUME"}])
+    stopka = _card_js(f"VolcastPlanCard.prototype._stopka.call({{_hass:{{language:'en'}},_t:VolcastPlanCard.prototype._t,_cena:VolcastPlanCard.prototype._cena,_etykietaCeny:VolcastPlanCard.prototype._etykietaCeny}},{attrs},{slots})")
+    assert "<b>x" not in stopka and "PLN/kWh" in stopka
+    # etykieta ze słownika i czas z atrybutu też przechodzą przez `esc()` — znaczniki nigdy nie trafiają do stopki
+    attrs = json.dumps({"currency": "EUR", "valid_until": "<i>t</i>"})
+    stopka = _card_js(f"VolcastPlanCard.prototype._stopka.call({{_hass:{{language:'en'}},_t:()=>'<u>l</u>',_cena:VolcastPlanCard.prototype._cena,_etykietaCeny:()=>'<u>l</u>'}},{attrs},{slots})")
+    assert "<u>l" not in stopka and "<i>t" not in stopka
+
+
+# Klucze, których wartość w `de` może legalnie równać się angielskiej (skrót, nazwa własna, termin techniczny).
+_DE_SAME_AS_EN = {"soc", "pv", "source_pv", "price_unit", "fallback"}
+
+
+def test_card_language_dictionaries_are_complete():
+    i18n = _card_js("I18N")
+    en = i18n["en"]
+    for lang in ("pl", "de"):
+        assert set(i18n[lang]) == set(en), lang
+        for key, value in i18n[lang].items():
+            assert isinstance(value, str) and value.strip(), (lang, key)
+    for key, value in i18n["de"].items():
+        if key not in _DE_SAME_AS_EN:
+            assert value != en[key], key
+            assert value != i18n["pl"][key], key
+
+
+def test_card_language_selection_and_locale():
+    assert _card_js("jezyk({language:'de-AT'})") == "de"
+    assert _card_js("jezyk({language:'DE'})") == "de"
+    assert _card_js("jezyk({language:'dewey'})") == "en"      # sam prefiks to za mało — kod albo kod z regionem
+    assert _card_js("jezyk({})") == "en"
+    assert _card_js("jezyk(undefined)") == "en"
+    assert _card_js("jezyk({language:'constructor'})") == "en"
+    assert _card_js("jezyk({language:'pl'})") == "pl"
+    assert _card_js("jezyk({language:'fr'})") == "en"
+    assert _card_js("jezyk(null)") == "en"
+    assert _card_js("LOKALE.de") == "de-DE"
+    assert _card_js("tlumacz({language:'de'},'price_buy')") == "Kaufpreis"

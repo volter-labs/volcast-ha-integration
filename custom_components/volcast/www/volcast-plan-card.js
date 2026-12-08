@@ -38,7 +38,7 @@ const PALETA = {
 };
 
 /** Słownik tekstów widocznych dla użytkownika. Język bierzemy z `hass.language`
- *  (każdy wariant `pl*` to polski, wszystko inne — angielski). */
+ *  (warianty `pl*`, `de*`; wszystko inne — angielski). */
 const I18N = {
   pl: {
     no_entity: 'Brak encji',
@@ -54,6 +54,8 @@ const I18N = {
     soc_forecast: 'Prognoza SoC',
     soc_forecast_hint: 'Prognoza (przed: godziny minione)',
     price_this_hour: 'Cena tej godziny',
+    price_buy: 'Cena zakupu',
+    price_sell: 'Cena sprzedaży',
     plan_until: 'Plan do',
     power_unset: 'moc niezadana',
     plan_target: 'cel planu',
@@ -85,6 +87,8 @@ const I18N = {
     soc_forecast: 'SoC forecast',
     soc_forecast_hint: 'Forecast (before: past hours)',
     price_this_hour: 'This hour price',
+    price_buy: 'Buy price',
+    price_sell: 'Sell price',
     plan_until: 'Plan until',
     power_unset: 'power not set',
     plan_target: 'plan target',
@@ -102,9 +106,49 @@ const I18N = {
     discharge_self: 'Battery → home', discharge_sell: 'Battery → grid',
     idle: 'Idle', grid_import: 'Grid import',
   },
+  de: {
+    no_entity: 'Entität fehlt',
+    no_plan: 'Kein Plan aus der Cloud',
+    control_on: 'Steuerung aktiv',
+    control_off: 'Steuerung ausgeschaltet',
+    control_paused_account: 'Steuerung durch das Konto pausiert',
+    control_no_cloud: 'Steuerung pausiert — keine Verbindung zur Cloud',
+    control_paused_foreign: 'Pausiert — Wechselrichter extern geändert',
+    control_trial: 'Testmodus (ohne Schreibzugriff)',
+    soc: 'SoC', pv: 'PV', home: 'Haus', battery: 'Batterie', grid: 'Netz',
+    import: 'Bezug', export: 'Einspeisung',
+    soc_forecast: 'SoC-Prognose',
+    soc_forecast_hint: 'Prognose (davor: vergangene Stunden)',
+    price_this_hour: 'Preis in dieser Stunde',
+    price_buy: 'Kaufpreis',
+    price_sell: 'Verkaufspreis',
+    plan_until: 'Plan bis',
+    power_unset: 'Leistung nicht vorgegeben',
+    plan_target: 'Planziel',
+    source: 'Quelle',
+    purpose: 'Zweck',
+    export_blocked: 'Einspeisung gesperrt',
+    past_hour: 'vergangene Stunde',
+    from_measurement: 'aus Messung',
+    fallback: 'Fallback',
+    price_unit: 'PLN/kWh',
+    source_pv: 'PV', source_grid: 'Netz', purpose_sell: 'Verkauf', purpose_self: 'Haus',
+    card_description: 'Speicher-Cockpit: aktuelle Wechselrichterwerte, Cloud-Plan und SoC-Prognose.',
+    self_consume: 'Eigenverbrauch', export_pv: 'PV → Netz',
+    charge_from_pv: 'Laden aus PV', charge_from_grid: 'Laden aus dem Netz',
+    discharge_self: 'Batterie → Haus', discharge_sell: 'Batterie → Netz',
+    idle: 'Leerlauf', grid_import: 'Netzbezug',
+  },
 };
 
-const jezyk = (hass) => (hass && hass.language || '').toLowerCase().startsWith('pl') ? 'pl' : 'en';
+/** Język karty z `hass.language` (dokładnie kod albo kod z regionem: `pl`, `pl-PL`, `de`, `de-AT`; reszta — angielski).
+ *  Kolejny język = jeden słownik w `I18N` + jeden wpis w `LOKALE`. */
+const LOKALE = { pl: 'pl-PL', de: 'de-DE', en: 'en-GB' };
+const jezyk = (hass) => {
+  const kod = (hass && hass.language || '').toLowerCase();
+  return Object.keys(I18N).find((j) => j !== 'en' && (kod === j || kod.startsWith(j + '-'))) || 'en';
+};
+
 const tlumacz = (hass, klucz) => (I18N[jezyk(hass)] || I18N.en)[klucz] || klucz;
 
 /** Kierunek slotu — do PROGNOZY SoC, nie do nazywania godziny.
@@ -176,6 +220,32 @@ const kategoriaZKierunku = (s) => {
       ? 'BATTERY_DISCHARGE_SELL' : 'BATTERY_DISCHARGE_SELF';
   }
   return s.action === 'idle' ? 'IDLE' : 'SELF_CONSUME';
+};
+
+/** Cena istotna dla właściciela w danym slocie.
+ *
+ *  `s.price` z sensora to cena AKCJI (zakup tylko przy ładowaniu z sieci, w każdym
+ *  innym trybie — sprzedaż), więc nie jest „ceną tej godziny". Zamiast niej:
+ *  godziny, w których energia jest sprzedawana (eksport PV, rozładowanie na
+ *  sprzedaż), pokazują cenę sprzedaży; wszystkie pozostałe (import, ładowanie,
+ *  autokonsumpcja, spoczynek) — cenę zakupu. Gdy slot nie ma jawnej ceny po tej
+ *  stronie (starszy kontrakt serwera, plan zapasowy), wracamy do `s.price`
+ *  bez przypisywania jej strony (`strona: null`). */
+const KATEGORIE_SPRZEDAZY = Object.freeze(['EXPORT_PV', 'BATTERY_DISCHARGE_SELL']);
+const cenaSlotu = (s) => {
+  if (!s) return null;
+  const sprzedaz = KATEGORIE_SPRZEDAZY.includes(kategoria(s));
+  const jawna = sprzedaz ? s.sell_price : s.buy_price;
+  if (jawna != null) return { cena: jawna, strona: sprzedaz ? 'sell' : 'buy' };
+  return s.price != null ? { cena: s.price, strona: null } : null;
+};
+
+/** Jednostka ceny: waluta konta z sensora; PLN i brak waluty zostają przy napisie
+ *  ze słownika (polski „zł/kWh" bez zmian). Waluta z sensora to dowolny napis do
+ *  8 znaków, więc przyjmujemy tylko 2–8 liter — inaczej wraca napis ze słownika. */
+const jednostkaCeny = (waluta, napisSlownika) => {
+  const w = typeof waluta === 'string' ? waluta.trim() : '';
+  return /^[A-Za-z]{2,8}$/.test(w) && w.toUpperCase() !== 'PLN' ? w + '/kWh' : napisSlownika;
 };
 
 const opisKategorii = (s) => {
@@ -296,7 +366,7 @@ class VolcastPlanCard extends HTMLElement {
       this._naglowek(st, a)
       + this._teraz(enc, soc)
       + (slots.length
-        ? this._wykres(slots, soc, Number(a.battery_capacity_kwh) || 10)
+        ? this._wykres(slots, soc, Number(a.battery_capacity_kwh) || 10, a.currency)
         : '<div class="pusto">' + this._t('no_plan') + '</div>')
       + (slots.length ? this._legenda(slots) : '')
       + this._stopka(a, slots));
@@ -401,7 +471,7 @@ class VolcastPlanCard extends HTMLElement {
     return out;
   }
 
-  _wykres(slots, socTeraz, pojemnosc) {
+  _wykres(slots, socTeraz, pojemnosc, waluta) {
     const n = slots.length;
     const W = n * KOL_W;
     const H = WYS_SLUP + WYS_SOC + MARGINES;
@@ -463,7 +533,7 @@ class VolcastPlanCard extends HTMLElement {
           + String(godzina(s.to)).padStart(2, '0') + ':00',
         t(cfg.klucz),
         s.power_w != null ? moc(s.power_w) : t('power_unset'),
-        s.price != null ? this._cena(s.price) : null,
+        this._cenaSlotu(s, waluta),
         // Prognoza SoC na tę godzinę — to, po co ta krzywa w ogóle jest.
         // Bieżąca godzina startuje od pomiaru, nie od projekcji; mówimy to wprost,
         // bo inaczej wartość wyglądałaby na wyliczoną dla pełnej godziny.
@@ -567,28 +637,41 @@ class VolcastPlanCard extends HTMLElement {
       + '<span class="poz"><i class="kreski"></i>' + this._t('soc_forecast_hint') + '</span></div>';
   }
 
-  /** Cena sformatowana wg języka karty — separator dziesiętny i jednostka. */
-  _cena(v) {
+  /** Cena sformatowana wg języka karty — separator dziesiętny i jednostka (waluta konta). */
+  _cena(v, waluta) {
     if (v == null) return '—';
     const lang = jezyk(this._hass);
-    const liczba = Number(v).toLocaleString(lang === 'pl' ? 'pl-PL' : 'en-GB',
-      { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    return liczba + ' ' + this._t('price_unit');
+    // Do 3 miejsc, bo ceny taryf bywają 3-cyfrowe (0,328; 0,0765) — dwa miejsca zaokrągliłyby je mylnie.
+    const liczba = Number(v).toLocaleString(LOKALE[lang],
+      { minimumFractionDigits: 2, maximumFractionDigits: 3 });
+    return liczba + ' ' + jednostkaCeny(waluta, this._t('price_unit'));
+  }
+
+  /** Etykieta ceny slotu: zakup/sprzedaż, a bez jawnej strony — dotychczasowy napis. */
+  _etykietaCeny(c) {
+    return this._t(c && c.strona ? 'price_' + c.strona : 'price_this_hour');
+  }
+
+  /** Cena slotu do tooltipu wiersza: „<etykieta> <cena>" albo null bez ceny. */
+  _cenaSlotu(s, waluta) {
+    const c = cenaSlotu(s);
+    return c ? this._etykietaCeny(c) + ' ' + this._cena(c.cena, waluta) : null;
   }
 
   _stopka(a, slots) {
     const lang = jezyk(this._hass);
     const doKiedy = a.valid_until
-      ? new Date(a.valid_until).toLocaleString(lang === 'pl' ? 'pl-PL' : 'en-GB',
+      ? new Date(a.valid_until).toLocaleString(LOKALE[lang],
         { weekday: 'short', hour: '2-digit', minute: '2-digit' })
       : '—';
     // Sensor nie ma ceny na najwyższym poziomie atrybutów — karta liczy ją z bieżącego
     // slotu planu, tak jak każde inne pole slotu.
     const biezacy = (slots || []).find((s) => s && s.now);
-    const cena = this._cena(biezacy ? biezacy.price : null);
+    const c = cenaSlotu(biezacy);
+    const cena = this._cena(c ? c.cena : null, a.currency);
     return '<div class="stopka">'
-      + '<span>' + this._t('price_this_hour') + ' <b>' + cena + '</b></span>'
-      + '<span>' + this._t('plan_until') + ' <b>' + doKiedy + '</b></span>'
+      + '<span>' + esc(this._etykietaCeny(c)) + ' <b>' + esc(cena) + '</b></span>'
+      + '<span>' + esc(this._t('plan_until')) + ' <b>' + esc(doKiedy) + '</b></span>'
       + '</div>';
   }
 
