@@ -1889,9 +1889,10 @@ class VolcastExecutor:
 
         `fresh_tou` — odczyt z odświeżonym blokiem programów (hub HA, `_fresh_tou_reading`): tylko pola
         programów i włącznik, bez progu „raz na odczyt” i bez bariery wieku odczytu — wiek obrazu liczy sama
-        telemetria, a słowa programów są świeże z definicji (każde najwyżej `TOU_DECISION_MAX_AGE_S` w chwili
-        zwrotu odczytu, także po dłuższym czekaniu cyklu; zapisane rejestry zawsze po zapisie). Zmiana, która
-        trafia na falownik po odczycie czujnika danego słowa, nie jest w nim jeszcze widoczna.
+        telemetria, a słowa programów pochodzą z odczytu magistrali na naszą prośbę, zakończonego najwyżej
+        `TOU_DECISION_MAX_AGE_S` przed zwrotem odczytu, także po dłuższym czekaniu cyklu (zapisane rejestry —
+        zawsze po zapisie; wyjątki: opis transportu `ha_modbus`, „Dowód odczytu”). Zmiana, która trafia na
+        falownik po odczycie czujnika danego słowa, nie jest w nim jeszcze widoczna.
         """
         reading = rd.source
         if reading is None:

@@ -105,6 +105,7 @@ class FakeBus:
 
 class ModbusRegisterSensor:                         # kształt czujnika bazowego HA: czyta przez `_hub`
     _hub = object()
+    _update_staged = False                          # HA `Entity`: wymuszone odpytanie w kolejce albo w toku
 
 
 class SlaveSensor:                                  # `slave_count`/`virtual_count`: encja koordynatora
@@ -152,7 +153,11 @@ class Inverter:
         for eid in self.entities.values():
             self.add_entity(eid)
         self.drop_writes = False                    # HA połyka błąd magistrali — usługa wraca bez błędu
+        # False = hub nie obsługuje próśb (zator): wymuszone odpytanie czeka w kolejce HA, aż hub odczyta czujnik
+        # (`refresh`), a kolejna prośba o ten sam czujnik tylko przepisuje stary stan z nowym stemplem
         self.refresh_on_request = True
+        self._turn: dict[int, asyncio.Event] = {}
+        self.dead: set[int] = set()                 # falownik nie odpowiada: odpytanie kończy się `unavailable`
         self.hass.services.handlers[("modbus", "write_register")] = self._write
         self.hass.services.schemas[("modbus", "write_register")] = schema
         self.hass.services.handlers[("homeassistant", "update_entity")] = self._update
@@ -174,8 +179,25 @@ class Inverter:
         return datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=self.clock.now)
 
     def refresh(self, addr: int) -> None:
+        """Odczyt czujnika z magistrali (odpytanie huba albo obsłużenie prośby z kolejki). Jak HA: ta sama wartość
+        przesuwa tylko `last_reported`."""
         self.clock.advance(0.01)                    # odczyt na magistrali trwa — stan stemplowany później
-        self.hass.states.set(self.entities[addr], str(self.bank[addr]), self.utcnow())
+        eid, value, now = self.entities[addr], str(self.bank[addr]), self.utcnow()
+        old = self.hass.states.get(eid)
+        if old is not None and old.state == value:
+            self.hass.states.set(eid, value, old.last_updated, reported=now)
+        else:
+            self.hass.states.set(eid, value, now)
+        turn = self._turn.pop(addr, None)
+        if turn is not None:
+            turn.set()
+
+    def restamp(self, addr: int) -> None:
+        """HA: `update_entity` dla encji z wymuszonym odpytaniem w kolejce — stary stan, nowy stempel, bez odczytu."""
+        self.clock.advance(0.001)
+        eid = self.entities[addr]
+        old = self.hass.states.get(eid)
+        self.hass.states.set(eid, old.state, old.last_updated, reported=self.utcnow())
 
     async def _write(self, data: dict) -> None:
         if self.drop_writes:
@@ -186,12 +208,25 @@ class Inverter:
             self.bank[data["address"] + i] = v
 
     async def _update(self, data: dict) -> None:
-        if not self.refresh_on_request:
-            return
         ids = data["entity_id"]
-        for a, eid in self.entities.items():
-            if eid in ids:
+        for a, eid in list(self.entities.items()):
+            if eid not in ids:
+                continue
+            entity = self.hass.data["sensor"].entities.get(eid)
+            if getattr(entity, "_update_staged", False):
+                self.restamp(a)
+            elif a in self.dead:
+                self.clock.advance(0.01)
+                self.hass.states.set(eid, "unavailable", self.utcnow())
+            elif self.refresh_on_request:
                 self.refresh(a)
+            else:
+                entity._update_staged = True
+                turn = self._turn[a] = asyncio.Event()
+                try:
+                    await turn.wait()               # wraca, gdy hub odczyta czujnik
+                finally:
+                    entity._update_staged = False
 
 
 def _transport(inv: Inverter, clock: FakeClock, *, registers=None, **kw) -> HaModbusTransport:
@@ -415,7 +450,7 @@ async def test_read_back_after_write_waits_for_a_refresh_and_requests_one(inv, c
         await t.write(148, [1, 2, 3], function=FC_WRITE_MULTIPLE)
     assert await t.read(148, 3) == [1, 2, 3]
     upd = [c[2] for c in inv.hass.services.calls if c[:2] == ("homeassistant", "update_entity")]
-    assert upd == [{"entity_id": [inv.entities[148], inv.entities[149], inv.entities[150]]}]
+    assert upd == [{"entity_id": [inv.entities[a]]} for a in (148, 149, 150)]      # osobna prośba na czujnik
 
 
 @pytest.mark.asyncio
@@ -466,13 +501,13 @@ async def test_natural_refresh_after_write_is_accepted(inv, clock):
 async def test_unchanged_value_counts_as_fresh_via_last_reported(inv, clock):
     """HA nie przesuwa `last_updated`, gdy wartość się nie zmienia — świeżość z `last_reported`."""
     t = _transport(inv, clock)
-    inv.refresh_on_request = False
     old = inv.hass.states.get(inv.entities[166]).last_updated
     with pytest.raises(WriteUnconfirmed):
         await t.write(166, [55], function=FC_WRITE_MULTIPLE)              # ta sama wartość
     clock.advance(1.0)
-    inv.hass.states.set(inv.entities[166], "55", old, reported=inv.utcnow())
-    assert await t.read(166, 1) == [55]
+    assert await t.read(166, 1) == [55]                                   # odpytanie na naszą prośbę
+    state = inv.hass.states.get(inv.entities[166])
+    assert state.last_updated == old and state.last_reported > old
 
 
 @pytest.mark.asyncio
@@ -523,22 +558,35 @@ async def test_read_fresh_on_old_sensor_requests_one_refresh_and_reads_the_new_w
 
 
 @pytest.mark.asyncio
-async def test_read_fresh_on_recent_sensor_reads_without_a_refresh(inv, clock):
+async def test_read_fresh_on_recently_read_sensor_reads_without_a_refresh(inv, clock):
     t = _transport(inv, clock)
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xFE]   # nasza prośba — dowód odczytu
     clock.advance(3.0)
     inv.bank[146] = 0xAB                            # zmiana niewidoczna — 3 s mieści się w `max_age_s`
     assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xFE]
-    assert _updates(inv) == [] and clock.sleeps == []
+    assert len(_updates(inv)) == 1 and clock.sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_read_fresh_does_not_take_a_recent_stamp_for_a_bus_read(inv, clock):
+    """Stempel stanu sprzed chwili (odpytanie huba, ale też zapis stanu bez odczytu) nie jest dowodem: bez własnej
+    prośby doprowadzonej do końca czujnik dostaje prośbę."""
+    t = _transport(inv, clock)
+    clock.advance(280.0)
+    inv.restamp(146)                                # świeży stempel, słowo sprzed 280 s
+    inv.bank[146] = 0xAB
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]
+    assert _updates(inv) == [{"entity_id": [inv.entities[146]]}]
 
 
 @pytest.mark.asyncio
 async def test_read_fresh_refreshes_only_the_old_words_and_checks_all_at_return(inv, clock):
     t = _transport(inv, clock)
     clock.advance(280.0)
-    inv.refresh(148)                                # 148 świeży, 149 sprzed 280 s
+    assert await t.read_fresh(148, 1, max_age_s=10, timeout_s=5) == [100]    # 148 odczytany, 149 sprzed 280 s
     inv.bank[149] = 7
     assert await t.read_fresh(148, 2, max_age_s=10, timeout_s=5) == [100, 7]
-    assert _updates(inv) == [{"entity_id": [inv.entities[149]]}]
+    assert _updates(inv) == [{"entity_id": [inv.entities[148]]}, {"entity_id": [inv.entities[149]]}]
 
 
 @pytest.mark.asyncio
@@ -569,7 +617,10 @@ async def test_concurrent_plain_read_cannot_satisfy_or_cancel_a_fresh_read(inv, 
     with pytest.raises(RequestTimeout):
         await task                                  # świeży odczyt nadal wymaga świeżego stanu
     inv.refresh_on_request = True
-    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xAB]   # nowe wywołanie — nowa prośba
+    inv.refresh(146)                                # hub w końcu obsługuje prośbę z kolejki
+    await asyncio.sleep(0)
+    inv.bank[146] = 0xAC
+    assert await t.read_fresh(146, 1, max_age_s=0, timeout_s=5) == [0xAC]    # nowe wywołanie — nowa prośba
     assert len(_updates(inv)) == 2
 
 
@@ -684,7 +735,7 @@ async def test_read_fresh_on_a_sensor_without_a_value_requests_a_refresh_and_rea
 async def test_read_fresh_on_a_persistently_unavailable_sensor_bounds_refresh_requests(inv, clock):
     from custom_components.volcast.core.transports import ha_modbus as mod
     t = _transport(inv, clock)
-    inv.refresh_on_request = False                  # falownik nie odpowiada — czujnik zostaje `unavailable`
+    inv.dead.add(146)                               # falownik nie odpowiada — czujnik zostaje `unavailable`
     _no_value(inv, clock, 146, "unavailable")
     start = clock.now
     with pytest.raises(MissingRegister) as err:
@@ -733,11 +784,12 @@ async def test_plain_read_of_a_cold_sensor_requests_a_refresh_and_still_fails(in
     start = clock.now
     with pytest.raises(RegisterNotLive):
         await t.read(148, 2)                        # słowo odtworzone nigdy nie wychodzi
-    assert _updates(inv) == [{"entity_id": [inv.entities[148], inv.entities[149]]}]
+    assert _updates(inv) == [{"entity_id": [inv.entities[148]]}, {"entity_id": [inv.entities[149]]}]
     assert clock.sleeps == [] and t.stats.timeouts == 0                     # bez czekania, bez przekroczeń czasu
     assert clock.now - start < 1.0
+    await asyncio.sleep(0)                                                  # prośby (zadania tła) dochodzą do huba
     assert await t.read(148, 2) == [0xAB, 200]                              # następny cykl: słowo z magistrali
-    assert len(_updates(inv)) == 1
+    assert len(_updates(inv)) == 2
 
 
 @pytest.mark.parametrize("value", ["unavailable", "unknown"])
@@ -757,7 +809,7 @@ async def test_plain_read_of_a_sensor_without_a_value_requests_a_refresh_and_sti
 async def test_plain_reads_of_a_dead_sensor_stay_within_the_refresh_throttle(inv, clock):
     from custom_components.volcast.core.transports import ha_modbus as mod
     t = _transport(inv, clock)
-    inv.refresh_on_request = False
+    inv.dead.add(146)
     _no_value(inv, clock, 146, "unavailable")
     start = clock.now
     for _ in range(13):                             # odpytanie co 10 s przez 2 min
@@ -854,7 +906,12 @@ async def test_register_writer_error_when_read_back_never_refreshes(clock, deye_
     from custom_components.volcast.core.registers import RegisterWrite
     from custom_components.volcast.core.write_sequence import ERROR
     inv = Inverter(clock, {146: 0xFE, 166: 55})
-    inv.refresh_on_request = False
+    write = inv.hass.services.handlers[("modbus", "write_register")]
+
+    async def write_then_stall(data):               # hub obsługuje odczyt przed zapisem, po zapisie staje
+        await write(data)
+        inv.refresh_on_request = False
+    inv.hass.services.handlers[("modbus", "write_register")] = write_then_stall
     w = RegisterWriter(RegisterClient(_transport(inv, clock, readback_timeout_s=20.0), deye_profile),
                        deye_profile)
     assert await w.async_write(RegisterWrite("tou.1.soc", 166, 60)) == ERROR
@@ -1112,8 +1169,9 @@ async def test_write_timeout_does_not_cancel_the_ha_call_and_marks_pending_on_co
         await asyncio.sleep(0)
     assert ha.finished and not ha.cancelled
     with pytest.raises(RequestTimeout):
-        await t.read(146, 1)                       # stempel sprzed końca zapisu — nadal nieświeży
-    inv.refresh(146)
+        await t.read(146, 1)                       # prośba sprzed końca zapisu — nadal nieświeży
+    inv.refresh(146)                                # hub obsługuje prośbę wysłaną po zapisie
+    await asyncio.sleep(0)
     assert await t.read(146, 1) == [0xFF]
 
 
@@ -1135,8 +1193,10 @@ async def test_cancelled_caller_does_not_cancel_the_ha_call(inv, clock):
     for _ in range(5):
         await asyncio.sleep(0)
     assert ha.finished and not ha.cancelled
-    inv.refresh(146)
-    assert await t.read(146, 1) == [0xFF]
+    inv.refresh_on_request = True
+    inv.refresh(146)                                # prośba sprzed końca zapisu — odczyt niczego nie dowodzi
+    assert await t.read(146, 1) == [0xFF]          # nowa prośba, po zapisie
+    assert len(_updates(inv)) == 2
 
 
 @pytest.mark.asyncio
@@ -1151,12 +1211,14 @@ async def test_late_rejection_after_timeout_leaves_no_pending_write(inv, clock):
     inv.hass.services.handlers[("modbus", "write_register")] = _late_reject
     with pytest.raises(WriteUnconfirmed):
         await t.write(146, [0xFF], function=FC_WRITE_MULTIPLE)
+    entry = t._pending[146]
     clock.advance(1.0)
-    inv.refresh(146)                                # odpytanie po limicie, przed odrzuceniem
     release.set()
     for _ in range(5):
         await asyncio.sleep(0)
-    # odrzucenie przed wykonaniem nie odnawia zapisu w toku — odpytanie po limicie wystarcza
+    # odrzucenie przed wykonaniem nie odnawia zapisu w toku — wystarcza prośba wysłana po limicie
+    assert t._pending[146] == entry
+    inv.refresh_on_request = True
     assert await t.read(146, 1) == [0xFE] and clock.sleeps == []
 
 
@@ -1215,3 +1277,164 @@ async def test_ha_modbus_transport_reports_dropped_write(clock, deye_profile):
     w = RegisterWriter(RegisterClient(_transport(inv, clock), deye_profile), deye_profile, readback=log)
     assert await w.async_write(RegisterWrite("tou.1.soc", 166, 60)) == ERROR
     assert log.items[0]["key"] == "tou.1.soc" and log.items[0]["read"] == 55 and len(events) == 1
+
+
+# ── dowód odczytu magistrali: stempel stanu to za mało ─────────────────────
+#
+# HA: `update_entity` dla czujnika, którego wymuszone odpytanie jeszcze stoi w kolejce, zapisuje STARY stan z nowym
+# stemplem, bez odczytu. Atrapa to odwzorowuje (`refresh_on_request = False` — prośba czeka na hub, kolejna prośba
+# przepisuje stan). Na prawdziwym HA: `tests_ha/test_ha_modbus_refresh_proof_real_ha.py`.
+
+
+def _ours(inv, addr: int) -> int:
+    return sum(1 for d in _updates(inv) if d == {"entity_id": [inv.entities[addr]]})
+
+
+@pytest.mark.asyncio
+async def test_second_fresh_read_while_the_first_request_is_queued_is_not_a_fresh_read(inv, clock):
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False                  # hub staje
+    clock.advance(280.0)
+    inv.bank[146] = 0xAB                            # właściciel zmienia rejestr
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=5)
+    stamp = inv.hass.states.get(inv.entities[146]).last_reported
+    with pytest.raises(RequestTimeout):             # druga próba: prośba nadal w kolejce — nie prosimy znowu
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=5)
+    assert _ours(inv, 146) == 1 and inv.hass.states.get(inv.entities[146]).last_reported == stamp
+    inv.refresh_on_request = True
+    inv.refresh(146)                                # hub rusza i obsługuje prośbę sprzed dwóch prób
+    await asyncio.sleep(0)
+    # odczyt z prośby sprzed tego wywołania nie spełnia progu „teraz” — nowa prośba, nowe słowo
+    inv.bank[146] = 0xAC
+    assert await t.read_fresh(146, 1, max_age_s=0, timeout_s=5) == [0xAC]
+    assert _ours(inv, 146) == 2
+
+
+@pytest.mark.asyncio
+async def test_restamp_by_someone_elses_request_is_not_a_fresh_read(inv, clock):
+    """Cudze `update_entity` w trakcie naszej prośby przepisuje stary stan z nowym stemplem: ani ten stempel, ani
+    koniec naszej prośby nie są wtedy dowodem — wywołanie prosi jeszcze raz."""
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False
+    clock.advance(280.0)
+    inv.bank[146] = 0xAB
+    task = asyncio.ensure_future(t.read_fresh(146, 1, max_age_s=0, timeout_s=5))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    before = inv.hass.states.get(inv.entities[146])
+    await inv.hass.services.async_call("homeassistant", "update_entity", {"entity_id": inv.entities[146]})
+    after = inv.hass.states.get(inv.entities[146])
+    assert after.state == before.state and after.last_reported > before.last_reported
+    assert not task.done()                          # świeży stempel niczego nie dał
+    inv.refresh_on_request = True
+    inv.refresh(146)                                # nasza pierwsza prośba dochodzi do skutku — ale była „skażona”
+    assert await task == [0xAB]
+    assert _ours(inv, 146) == 2
+
+
+@pytest.mark.asyncio
+async def test_sensor_queued_by_someone_else_is_not_asked(inv, clock):
+    t = _transport(inv, clock)
+    clock.advance(280.0)
+    entity = inv.hass.data["sensor"].entities[inv.entities[146]]
+    entity._update_staged = True                    # cudze wymuszone odpytanie stoi w kolejce HA
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=5)
+    assert _updates(inv) == []                      # nasza prośba byłaby tylko przepisaniem starego stanu
+    inv.refresh(146)                                # tamto odpytanie doszło — ale to nie nasza prośba
+    entity._update_staged = False
+    assert await t.read_fresh(146, 1, max_age_s=0, timeout_s=5) == [0xFE]
+    assert _ours(inv, 146) == 1
+
+
+@pytest.mark.asyncio
+async def test_entity_without_the_queue_flag_is_never_fresh(inv, clock):
+    """Brak flagi kolejki (inna wersja HA): nie da się odróżnić odczytu od przepisania stanu — fail-closed."""
+    class Unknown:
+        _hub = object()
+    inv.add_entity(inv.entities[146], entity=Unknown())
+    t = _transport(inv, clock)
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
+    assert _updates(inv) == []
+
+
+@pytest.mark.asyncio
+async def test_proof_belongs_to_the_entity_object(inv, clock):
+    """Przeładowanie `modbus` daje nowy obiekt encji z odtworzonym stanem — dawny dowód odczytu go nie dotyczy."""
+    t = _transport(inv, clock)
+    assert await t.read_fresh(146, 1, max_age_s=10, timeout_s=5) == [0xFE]
+    assert t.refreshed_at_mono([146]) is not None
+    inv.add_entity(inv.entities[146])
+    assert t.refreshed_at_mono([146]) is None
+
+
+@pytest.mark.asyncio
+async def test_read_back_is_shared_by_concurrent_reads_without_a_second_request(inv, clock):
+    """Zwykłe odpytanie tego samego bloku w trakcie odczytu zwrotnego czeka na TĘ SAMĄ prośbę — druga przepisałaby
+    w HA słowo sprzed zapisu z nowym stemplem i odczyt zwrotny wziąłby je za stan po zapisie."""
+    t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=0.5)
+    with pytest.raises(WriteUnconfirmed):
+        await t.write(166, [60], function=FC_WRITE_MULTIPLE)
+    inv.refresh_on_request = False                  # zajęty hub: kolej czujnika dopiero za chwilę
+    back = asyncio.ensure_future(t.read(166, 1))
+    poll = asyncio.ensure_future(t.read(166, 1))
+    for _ in range(4):
+        await asyncio.sleep(0)
+    assert _ours(inv, 166) == 1 and not back.done() and not poll.done()
+    inv.refresh(166)
+    assert await back == [60] and await poll == [60]
+    assert _ours(inv, 166) == 1
+
+
+@pytest.mark.asyncio
+async def test_request_sent_before_a_write_does_not_confirm_it(inv, clock):
+    """Porządek prośby względem zapisu liczony numerem, nie zegarem: prośba sprzed zapisu obsłużona po nim
+    (hub czyta ją PRZED ramką zapisu) nie jest odczytem zwrotnym — także gdy zegar nie drgnął."""
+    t = _transport(inv, clock, readback_timeout_s=30.0, readback_poll_s=0.5)
+    inv.refresh_on_request = False
+    early = asyncio.ensure_future(t.read_fresh(166, 1, max_age_s=0, timeout_s=20))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    with pytest.raises(WriteUnconfirmed):
+        await t.write(166, [60], function=FC_WRITE_MULTIPLE)
+    inv.bank[166] = 55                              # stan sprzed ramki (hub odczytał czujnik przed zapisem)
+    inv.refresh(166)
+    inv.bank[166] = 60
+    inv.refresh_on_request = True
+    assert await early == [60]                      # po zapisie liczy się dopiero prośba wysłana po nim
+    assert _ours(inv, 166) == 2
+
+
+@pytest.mark.asyncio
+async def test_request_without_an_end_stops_being_in_flight(inv, clock):
+    from custom_components.volcast.core.transports import ha_modbus as mod
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=5)
+    entity = inv.hass.data["sensor"].entities[inv.entities[146]]
+    assert entity._update_staged
+    clock.advance(mod.REFRESH_FLIGHT_MAX_S)
+    with pytest.raises(RequestTimeout):             # nadal w kolejce HA — bez nowej prośby, nigdy „świeży”
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=5)
+    assert _ours(inv, 146) == 1 and t.refreshed_at_mono([146]) is None
+    inv.refresh_on_request = True
+    inv.refresh(146)                                # spóźniony koniec porzuconej prośby niczego nie dowodzi
+    await asyncio.sleep(0)
+    assert t.refreshed_at_mono([146]) is None
+    assert await t.read_fresh(146, 1, max_age_s=0, timeout_s=5) == [0xFE]
+
+
+@pytest.mark.asyncio
+async def test_one_read_call_asks_for_a_sensor_a_bounded_number_of_times(inv, clock):
+    from custom_components.volcast.core.transports import ha_modbus as mod
+
+    async def no_read(_data):                       # prośba wraca od razu bez zapisu stanu (błąd odpytania w HA)
+        return None
+    inv.hass.services.handlers[("homeassistant", "update_entity")] = no_read
+    t = _transport(inv, clock)
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=30)
+    assert _ours(inv, 146) == mod.REFRESH_TRIES

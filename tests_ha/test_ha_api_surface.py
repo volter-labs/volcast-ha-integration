@@ -70,3 +70,15 @@ def test_issue_severity_used_by_integration_is_real():
 def test_options_flow_base_still_available():
     # Klasa bazowa przepływu opcji jest wycofywana w rdzeniu; dla integracji własnych działa.
     assert hasattr(config_entries, "OptionsFlowWithConfigEntry")
+
+
+def test_entity_forced_update_queue_flag():
+    """Transport `ha_modbus` czyta `Entity._update_staged` (wymuszone odpytanie w kolejce albo w toku): przy
+    ustawionej fladze kolejne `update_entity` nie czyta magistrali, tylko przepisuje stary stan z nowym stemplem.
+    Bez tej flagi transport niczego nie uznaje za świeży odczyt (fail-closed) — sterowanie przez hub by stanęło."""
+    from homeassistant.helpers.entity import Entity
+    assert Entity._update_staged is False
+    src = inspect.getsource(Entity.async_device_update)
+    assert "if self._update_staged:" in src and "self._update_staged = True" in src
+    # po wymuszonym odpytaniu stan jest zapisywany także wtedy, gdy samo odpytanie zostało pominięte
+    assert "_async_write_ha_state()" in inspect.getsource(Entity.async_update_ha_state)

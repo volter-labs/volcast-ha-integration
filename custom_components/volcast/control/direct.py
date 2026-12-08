@@ -115,11 +115,13 @@ TOU_FRESH_TIMEOUT_S = 10.0
 # `STOP_WRITE_TIMEOUT_S` — tak jak dotąd.
 TOU_FRESH_CYCLE_MAX_AGE_S = 0.0
 TOU_FRESH_CYCLE_TIMEOUT_S = 30.0
-# hub: najstarsze słowo programów w chwili zwrotu `async_read_tou_fresh` (czyli decyzji wykonawcy), w obu
-# trybach. Tyle samo, ile dawał dawny pojedynczy limit (10 s wieku w chwili prośby + 10 s czekania) — dłuższe
-# czekanie NIE wydłuża okna, w którym zmiana właściciela na falowniku nie jest jeszcze widoczna w słowach. Hub,
-# który odświeża czujniki programów dłużej niż tyle od pierwszego do ostatniego, nie daje odczytu (brak zapisu,
-# ponowienie w następnym cyklu).
+# hub: najstarszy potwierdzony odczyt słów programów w chwili zwrotu `async_read_tou_fresh` (czyli decyzji
+# wykonawcy), w obu trybach. Tyle samo, ile dawał dawny pojedynczy limit (10 s wieku w chwili prośby + 10 s
+# czekania) — dłuższe czekanie NIE wydłuża okna, w którym zmiana właściciela na falowniku nie jest jeszcze
+# widoczna w słowach. Hub, który odświeża czujniki programów dłużej niż tyle od pierwszego do ostatniego, nie
+# daje odczytu (brak zapisu, ponowienie w następnym cyklu). Liczone od KOŃCA naszej prośby o czujnik (transport,
+# „Dowód odczytu”), nie od stempla stanu: samo słowo może być starsze o czas jednej transakcji huba, a gwarancja
+# ma wyjątki opisane w transporcie (połknięty błąd odpytania w HA razem z innym zapisem stanu).
 TOU_DECISION_MAX_AGE_S = 20.0
 
 
@@ -843,11 +845,13 @@ class DirectConnection:
            ze stanem starszym niż `max_age_s` w chwili prośby; 0 = wszystkie; wspólne czekanie `timeout_s`);
         2. zwykły odczyt stanu (`_poll`): obraz huba to stany czujników, więc zawiera już odświeżone słowa (albo
            nowsze), a reszta odczytu (tożsamość, telemetria) przechodzi te same sprawdzenia co odpytywanie;
-        3. próg wieku w chwili zwrotu: najstarszy stempel czujników tych słów, zmierzony PRZED odczytem stanu
-           (stan czujnika tylko młodnieje, więc każde słowo odczytu ma stempel nie starszy), nie może być w
-           chwili zwrotu starszy niż `TOU_DECISION_MAX_AGE_S`. Po tym sprawdzeniu nie ma już `await` — wołający
-           decyduje na słowach, które w tej chwili mają najwyżej tyle; zapisane przez nas rejestry są zawsze po
-           zapisie.
+        3. próg wieku w chwili zwrotu: koniec najstarszego potwierdzonego odczytu tych czujników
+           (`refreshed_at_mono` — własna prośba doprowadzona do końca, nie stempel stanu), zmierzony PRZED
+           odczytem stanu (późniejszy odczyt czujnika może tylko odmłodzić słowo, nigdy dowód słowa już
+           wziętego do obrazu), nie może być w chwili zwrotu starszy niż `TOU_DECISION_MAX_AGE_S`. Po tym
+           sprawdzeniu nie ma już `await` — wołający decyduje na słowach odczytanych z magistrali najwyżej tyle
+           temu (z dokładnością do jednej transakcji huba i wyjątków z opisu transportu); zapisane przez nas
+           rejestry są zawsze po zapisie.
 
         `max_age_s` i `timeout_s` zmieniają tylko to, o które czujniki prosimy i jak długo czekamy na hub, nigdy
         to, jak stare słowa przechodzą (punkt 3 jest wspólny). Domyślne — powrót poza cyklem; działający cykl
@@ -862,8 +866,8 @@ class DirectConnection:
             return None
         transport = self.client.transport
         read_fresh = getattr(transport, "read_fresh", None)
-        image_at_mono = getattr(transport, "image_at_mono", None)
-        if not callable(read_fresh) or not callable(image_at_mono):
+        refreshed_at_mono = getattr(transport, "refreshed_at_mono", None)
+        if not callable(read_fresh) or not callable(refreshed_at_mono):
             return None
         runs = plan_blocks(write_addresses(self.profile), max_count=_U16_WORDS, max_gap=0)
         if not runs:
@@ -888,8 +892,9 @@ class DirectConnection:
             before = self.reading
             if self._stopped:
                 return None
-            # najstarszy stempel czujników tych słów TERAZ — odczyt stanu niżej bierze te same stany albo nowsze
-            oldest = image_at_mono(a for addr, n in runs for a in range(addr, addr + n))
+            # najstarszy potwierdzony odczyt tych słów TERAZ — odczyt stanu niżej bierze te same stany albo nowsze;
+            # zmierzony po nim wziąłby dowód odczytu, którego słowa w obrazie jeszcze nie ma
+            oldest = refreshed_at_mono(a for addr, n in runs for a in range(addr, addr + n))
             await self._poll_in_task()
             reading = self.reading
             # `_poll` zostawia poprzedni odczyt przy błędzie — tylko NOWY odczyt niesie odświeżone słowa

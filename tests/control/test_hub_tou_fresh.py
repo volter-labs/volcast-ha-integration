@@ -8,6 +8,7 @@ i włącznika (`DirectConnection.async_read_tou_fresh`): obca zmiana widoczna do
 Zestaw czujników — minimalny (bez 147, 160–165, 589): jak szablon huba po odchudzeniu."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import dataclasses
 
@@ -98,14 +99,9 @@ def shifted_plan() -> dict:
 
 
 def block_refresh(h, addrs) -> None:
-    """Hub odpytuje na żądanie wszystkie czujniki poza `addrs` (np. wolne czujniki jednego bloku programów)."""
-    blocked = {h.hub.entities[a] for a in addrs if a in h.hub.entities}
-
-    async def partial(data):
-        ids = data["entity_id"]
-        ids = [ids] if isinstance(ids, str) else ids
-        await h.hub._update({"entity_id": [e for e in ids if e not in blocked]})
-    h.hass.services.handlers[("homeassistant", "update_entity")] = partial
+    """Hub nie obsługuje próśb o czujniki `addrs` (np. zator na jednym bloku programów): ich wymuszone odpytania
+    stoją w kolejce HA, reszta odświeża się od razu. `h.hub.serve()` — hub rusza."""
+    h.hub.stalled.update(a for a in addrs if a in h.hub.entities)
 
 
 def count_writer(h) -> list:
@@ -269,7 +265,7 @@ async def test_restore_without_a_program_refresh_waits(make_hass, issues):
         await h.cycle(61.0, scan=tele(h))
         assert calls == [] and len(h.service_writes()) == n and h.ex.owned
         assert (h.ex.last_decision.status, h.ex.last_decision.reason) == ("error", "restore_failed")
-        h.hass.services.handlers[("homeassistant", "update_entity")] = h.hub._update
+        h.hub.serve()
         await h.cycle(61.0, scan=tele(h))                  # następny cykl: powrót dochodzi
         assert not h.ex.owned and h.ex.last_decision.status == "restore"
     finally:
@@ -436,31 +432,19 @@ async def test_tou_fresh_read_is_hub_only(make_hass, rtu_tcp_sim, issues):
 
 
 def busy_hub(h, per_sensor_s: float, *, on_refresh=None) -> None:
-    """Hub zajęty czujnikami użytkownika: czujnik programów, o który proszono, dostaje nowy stan dopiero w swojej
-    kolejce — jeden na `per_sensor_s`, w kolejności próśb (bloki programów po sobie). Czujniki tożsamości od razu
-    (jej limit czasu to osobna sprawa). `on_refresh(adres)` — tuż po odczycie czujnika z magistrali."""
-    by_id = {eid: a for a, eid in h.hub.entities.items()}
-    queue: list[tuple[float, int]] = []
-
-    async def enqueue(data):
-        ids = data["entity_id"]
-        for eid in [ids] if isinstance(ids, str) else ids:
-            if not _tou(by_id[eid]):
-                h.hub.refresh(by_id[eid])
-                continue
-            due = max(queue[-1][0] if queue else 0.0, h.clock.now) + per_sensor_s
-            queue.append((due, by_id[eid]))
-    h.hass.services.handlers[("homeassistant", "update_entity")] = enqueue
+    """Hub zajęty czujnikami użytkownika: czujnik programów, o który proszono, jest odczytywany dopiero w swojej
+    kolejce — jeden na `per_sensor_s`, w kolejności próśb (bloki programów po sobie), a prośba wraca po odczycie.
+    Czujniki tożsamości od razu (jej limit czasu to osobna sprawa). `on_refresh(adres)` — tuż po odczycie
+    czujnika z magistrali."""
+    h.hub.busy_s, h.hub.busy_filter, h.hub.on_read = per_sensor_s, _tou, on_refresh
     transport = h.conn.client.transport
     wait = transport._sleep
 
     async def sleep(dt):
         await wait(dt)
-        while queue and queue[0][0] <= h.clock.now:
-            addr = queue.pop(0)[1]
-            h.hub.refresh(addr)
-            if on_refresh is not None:
-                on_refresh(addr)
+        h.hub.pump()
+        for _ in range(2):                                  # prośby obsłużone w tej chwili kończą się od razu
+            await asyncio.sleep(0)
     transport._sleep = sleep
 
 
@@ -575,9 +559,10 @@ def asked(h, since: int = 0) -> set[int]:
     return out
 
 
-def polled_recently(h, ago_s: float = 8.0) -> None:
-    """Hub odpytał jeden czujnik programów `ago_s` przed prośbą (własne odpytywanie użytkownika)."""
-    h.hub.refresh(RECENT)
+async def read_recently(h, ago_s: float = 8.0) -> None:
+    """Jeden czujnik programów odczytany na NASZĄ prośbę `ago_s` wcześniej (np. odczyt pisarza przed zapisem) —
+    tylko taki odczyt jest dowodem; stempel z własnego odpytywania huba nim nie jest."""
+    await h.conn.client.transport.read_fresh(RECENT, 1, max_age_s=0, timeout_s=5)
     h.clock.advance(ago_s)
 
 
@@ -590,12 +575,12 @@ def test_cycle_refresh_settings_travel_together():
 
 @pytest.mark.asyncio
 async def test_cycle_refresh_asks_for_every_program_sensor_also_a_recently_polled_one(make_hass, issues):
-    """Zajęty hub (ok. 15 s na 25 czujników), jeden czujnik odpytany 8 s przed prośbą: bez prośby o niego jego
-    słowo miałoby w chwili decyzji ok. 23 s — odmowa cykl po cyklu przy odpytywaniu zgranym z cyklem."""
+    """Zajęty hub (ok. 15 s na 25 czujników), jeden czujnik odczytany 8 s przed prośbą: bez prośby o niego jego
+    słowo miałoby w chwili decyzji ok. 23 s — odmowa."""
     h = await _hub(make_hass)
     try:
         h.clock.advance(30.0)
-        polled_recently(h)
+        await read_recently(h)
         busy_hub(h, 0.6)
         n, start = len(refreshes(h)), h.clock.now
         fresh = await h.conn.async_read_tou_fresh(**CYCLE)
@@ -608,11 +593,11 @@ async def test_cycle_refresh_asks_for_every_program_sensor_also_a_recently_polle
 
 @pytest.mark.asyncio
 async def test_default_refresh_asks_only_for_stale_program_sensors_and_gives_up_early(make_hass, issues):
-    """Powrót poza cyklem bez zmian: prośba tylko o czujniki starsze niż 10 s, czekanie najwyżej 10 s."""
+    """Powrót poza cyklem bez zmian: prośba tylko o czujniki bez odczytu z ostatnich 10 s, czekanie najwyżej 10 s."""
     h = await _hub(make_hass)
     try:
         h.clock.advance(30.0)
-        polled_recently(h)
+        await read_recently(h)
         busy_hub(h, 0.6)
         n, start = len(refreshes(h)), h.clock.now
         assert await h.conn.async_read_tou_fresh() is None
@@ -629,7 +614,7 @@ async def test_plan_write_waits_out_a_busy_hub_with_a_recently_polled_program_se
         await _owned(h)
         await _new_plan(h)
         h.clock.advance(3700.0)
-        polled_recently(h)
+        await read_recently(h)
         busy_hub(h, 0.6)
         n = len(h.service_writes())
         await h.cycle(0.0, scan=tele(h))
@@ -644,7 +629,7 @@ async def test_restore_outside_a_cycle_asks_only_for_stale_program_sensors(make_
     try:
         await _owned(h)
         h.clock.advance(61.0)
-        polled_recently(h)
+        await read_recently(h)
         busy_hub(h, 0.6)
         n, start, writes = len(refreshes(h)), h.clock.now, len(h.service_writes())
         await h.ex.async_restore_now()
@@ -745,6 +730,39 @@ async def test_restore_outside_a_cycle_keeps_the_short_wait(make_hass, issues):
         await h.ex.async_restore_now()
         assert h.clock.now - start < 12.0
         assert calls == [] and len(h.service_writes()) == n and h.ex.owned
+    finally:
+        await h.close()
+
+
+# ── hub staje: prośby w kolejce HA, kolejna próba nie może uznać starych słów za świeże ──
+
+
+@pytest.mark.asyncio
+async def test_stalled_hub_never_feeds_a_later_attempt_with_restamped_words(make_hass, issues):
+    """Hub przestaje obsługiwać czujniki programów: pierwsza próba kończy się bez odczytu, a jej prośby zostają
+    w kolejce HA. Ponowna prośba o taki czujnik przepisałaby w HA stary stan z nowym stemplem — następny cykl
+    nie może z takich słów ani decydować, ani pisać. Zmiana właściciela sprzed zatoru wychodzi dopiero, gdy hub
+    naprawdę odczyta czujniki: jako przejęcie, nie nadpisanie."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        owner = h.hub.bank[SOC1 + 1] - 7
+        h.hub.bank[SOC1 + 1] = owner                        # właściciel zmienia program na falowniku
+        block_refresh(h, range(TOU_LO, TOU_HI + 1))
+        n = len(h.service_writes())
+        calls = count_writer(h)
+        await h.cycle(3700.0, scan=tele(h))
+        assert (h.ex.last_decision.status, h.ex.last_decision.reason) == ("blocked", "tou_refresh_failed")
+        first = len(refreshes(h))
+        for _ in range(2):                                  # kolejne cykle w trakcie zatoru
+            await h.cycle(61.0, scan=tele(h))
+            assert (h.ex.last_decision.status, h.ex.last_decision.reason) == ("blocked", "tou_refresh_failed")
+        assert calls == [] and len(h.service_writes()) == n and h.hub.bank[SOC1 + 1] == owner
+        assert not any(_tou(a) for a in asked(h, first))    # żadnej drugiej prośby o czujnik z kolejki
+        h.hub.serve()                                       # hub rusza
+        await h.cycle(61.0, scan=tele(h))
+        assert h.ex.paused and len(h.service_writes()) == n and h.hub.bank[SOC1 + 1] == owner
     finally:
         await h.close()
 

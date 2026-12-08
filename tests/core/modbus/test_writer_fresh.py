@@ -159,12 +159,24 @@ async def test_no_refresh_on_conditional_restore_is_error_without_a_frame(clock,
 
 
 @pytest.mark.asyncio
-async def test_recent_sensor_needs_no_refresh_before_write(clock, writer_sleeps):
+async def test_recently_read_sensor_needs_no_refresh_before_write(clock, writer_sleeps):
     inv, w = _hub(clock)
-    clock.advance(3.0)                              # stan sprzed 3 s — mieści się w oknie świeżości
+    await w.client.transport.read_fresh(GC2, 1, max_age_s=10, timeout_s=5)   # np. blok programów przed decyzją
+    clock.advance(3.0)                              # odczyt sprzed 3 s — mieści się w oknie świeżości
+    n = len(_calls(inv))
     assert await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1)) == OK
-    assert _calls(inv)[0] == ("modbus", "write_register")     # zero `update_entity` przed zapisem
+    assert _calls(inv)[n] == ("modbus", "write_register")     # zero `update_entity` przed zapisem
     assert inv.bank[GC2] == 1
+
+
+@pytest.mark.asyncio
+async def test_recent_stamp_alone_is_refreshed_before_write(clock, writer_sleeps):
+    """Stan stemplowany przed chwilą bez naszej prośby (odpytanie huba albo zapis stanu bez odczytu) nie jest
+    dowodem odczytu magistrali — pisarz prosi o czujnik przed zapisem."""
+    inv, w = _hub(clock)
+    clock.advance(3.0)
+    assert await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1)) == OK
+    assert _calls(inv)[:2] == [("homeassistant", "update_entity"), ("modbus", "write_register")]
 
 
 @pytest.mark.asyncio
@@ -173,7 +185,8 @@ async def test_read_back_after_write_is_unchanged(clock, writer_sleeps):
     inv, w = _hub(clock)
     clock.advance(3.0)
     assert await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1)) == OK
-    assert _calls(inv) == [("modbus", "write_register"), ("homeassistant", "update_entity")]
+    assert _calls(inv) == [("homeassistant", "update_entity"), ("modbus", "write_register"),
+                           ("homeassistant", "update_entity")]
 
 
 # ── transport bez `demand_fresh` (TCP, UDP, Solarman): ścieżka bez zmian ──
@@ -233,8 +246,13 @@ async def test_write_outside_the_profile_is_not_sent(clock, writer_sleeps):
 @pytest.mark.asyncio
 async def test_error_after_a_frame_stays_ambiguous(clock, writer_sleeps):
     inv, w = _hub(clock, readback_timeout_s=30.0, readback_poll_s=1.0)
-    clock.advance(3.0)                              # świeży czujnik — odczyt przed zapisem bez odświeżenia
-    inv.refresh_on_request = False                  # odczyt zwrotny bez odświeżenia → nieznany
+    clock.advance(3.0)
+    write = inv.hass.services.handlers[("modbus", "write_register")]
+
+    async def write_then_stall(data):               # odczyt zwrotny bez odświeżenia → nieznany
+        await write(data)
+        inv.refresh_on_request = False
+    inv.hass.services.handlers[("modbus", "write_register")] = write_then_stall
     out = await w.async_write(RegisterWrite("tou.2.grid_charge", GC2, 1))
     assert out == ERROR and not is_not_sent(out)
     assert [d["address"] for d in inv.hass.services.writes()] == [GC2]

@@ -21,9 +21,7 @@ def _identity_refreshes(h) -> int:
 
 
 def _hub_silent(h) -> None:
-    async def ignore(_data):                        # hub nie odpowiada na prośby o odczyt
-        return None
-    h.hass.services.handlers[("homeassistant", "update_entity")] = ignore
+    h.hub.stalled.update(h.hub.entities)            # hub nie obsługuje próśb o odczyt — stoją w kolejce HA
 
 
 def test_hub_identity_retry_interval():
@@ -36,7 +34,6 @@ async def test_failed_hub_identity_is_not_refreshed_on_every_poll(make_hass, iss
     try:
         await h.conn.async_start()
         assert h.conn.identity == "confirmed"
-        good = h.hass.services.handlers[("homeassistant", "update_entity")]
         _hub_silent(h)
         h.conn._recheck = True                       # zdarzenie łącza: potwierdzenie od nowa
         h.conn.identity = "pending"
@@ -52,7 +49,7 @@ async def test_failed_hub_identity_is_not_refreshed_on_every_poll(make_hass, iss
         assert 1 <= asked <= 1 + int(elapsed // direct_mod.IDENTITY_HUB_RETRY_S)
         assert asked < 6
 
-        h.hass.services.handlers[("homeassistant", "update_entity")] = good    # hub wraca
+        h.hub.serve()                                # hub wraca
         h.clock.advance(direct_mod.IDENTITY_HUB_RETRY_S)
         await h.conn.async_poll()
         assert h.conn.identity == "confirmed"
