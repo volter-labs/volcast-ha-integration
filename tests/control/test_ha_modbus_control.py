@@ -5,6 +5,7 @@ czujniki `volcast_reg_<adres>` odświeżają się na żądanie (`update_entity`)
 Bez sieci: żadnego gniazda (fabryka transportu sieciowego w tych testach rzuca)."""
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -98,6 +99,7 @@ class HubSensor:
         self._input_type = "holding"
         self._count = 1
         self._scan_interval = scan
+        self._update_staged = False                  # HA `Entity`: wymuszone odpytanie w kolejce albo w toku
         self._data_type, self._swap, self._scale, self._offset, self._precision = "uint16", None, 1, 0, 0
 
 
@@ -109,6 +111,14 @@ class FakeHub:
         self.bank = dict(words)
         self.writes: list[dict] = []                 # dane wywołań `modbus.write_register` (w kolejności)
         self.on_write = None                         # podgląd stanu wykonawcy w chwili zapisu
+        # Kolejka wymuszonych odpytań (jak HA: `update_entity` wraca dopiero po odczycie czujnika przez hub, a
+        # kolejna prośba o czujnik z kolejki tylko przepisuje jego stary stan z nowym stemplem — bez odczytu).
+        self.busy_s: float | None = None             # zajęty hub: czujnik z kolejki co tyle sekund (`pump`)
+        self.busy_filter = lambda _addr: True        # których czujników dotyczy kolejka
+        self.stalled: set[int] = set()               # czujniki, których hub w ogóle nie obsługuje (`serve`)
+        self.on_read = None                          # tuż po odczycie czujnika z kolejki: `on_read(adres)`
+        self._queue: list[tuple[float, int, asyncio.Event]] = []
+        self._held: dict[int, asyncio.Event] = {}
         hass.states = States()
         hass.bus = FakeBus()
         hass.late_events = False
@@ -144,6 +154,29 @@ class FakeHub:
         self.clock.advance(0.01)                     # odczyt na magistrali trwa — stan stemplowany później
         self.hass.states.set(self.entities[addr], self.bank[addr], self.utcnow())
 
+    def restamp(self, addr: int) -> None:
+        """Stary stan z nowym stemplem, bez odczytu magistrali."""
+        self.clock.advance(0.001)
+        eid = self.entities[addr]
+        self.hass.states.set(eid, self.hass.states.get(eid).state, self.utcnow())
+
+    def pump(self) -> None:
+        """Czas minął: zajęty hub odczytuje czujniki z kolejki, których kolej już przyszła."""
+        while self._queue and self._queue[0][0] <= self.clock.now:
+            _due, addr, turn = self._queue.pop(0)
+            self.refresh(addr)
+            if self.on_read is not None:
+                self.on_read(addr)
+            turn.set()
+
+    def serve(self) -> None:
+        """Hub rusza: odczytuje czujniki, których prośby stały w kolejce (`stalled`)."""
+        self.stalled.clear()
+        for addr, turn in list(self._held.items()):
+            self.refresh(addr)
+            turn.set()
+        self._held.clear()
+
     def scan(self, addrs=None) -> None:
         """Zwykłe odpytanie czujników (`scan_interval`) — wszystkich albo podanych."""
         for a in sorted(self.entities if addrs is None else addrs):
@@ -164,8 +197,27 @@ class FakeHub:
     async def _update(self, data: dict) -> None:
         ids = data["entity_id"]
         for a, eid in list(self.entities.items()):
-            if eid in ids:
+            if eid not in ids:
+                continue
+            sensor = self.sensor(a)
+            if sensor._update_staged:
+                self.restamp(a)
+                continue
+            queued = self.busy_s is not None and self.busy_filter(a)
+            if a not in self.stalled and not queued:
                 self.refresh(a)
+                continue
+            turn = asyncio.Event()
+            if a in self.stalled:
+                self._held[a] = turn
+            else:
+                due = max(self._queue[-1][0] if self._queue else 0.0, self.clock.now) + self.busy_s
+                self._queue.append((due, a, turn))
+            sensor._update_staged = True
+            try:
+                await turn.wait()
+            finally:
+                sensor._update_staged = False
 
     async def foreign_write(self, addr: int, value: int) -> None:
         """Drugi sterownik użytkownika: ten sam hub i urządzenie, własne wywołanie usługi."""

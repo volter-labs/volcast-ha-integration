@@ -593,6 +593,10 @@
       "title": "O Volcast não consegue controlar o inversor através dos sensores do hub Modbus",
       "description": "O Volcast controla este inversor através do seu hub Modbus do Home Assistant e lê-o com sensores de registos em bruto. Faltam alguns registos necessários, ou os respetivos sensores não leem o inversor em que o Volcast escreve (o mesmo hub e o mesmo endereço de dispositivo, um registo holding por sensor): {registers}. Até isto ser corrigido, o Volcast não altera as definições do inversor. Adicione ou corrija os sensores do excerto YAML do Volcast e recarregue o Volcast."
     },
+    "ha_modbus_read_proof": {
+      "title": "O Volcast não consegue confirmar as leituras dos sensores Modbus nesta versão do Home Assistant",
+      "description": "O Volcast controla este inversor através do seu hub Modbus do Home Assistant. Antes de escrever, tem de confirmar que cada sensor de registo foi realmente lido do inversor. Esta versão do Home Assistant não permite confirmá-lo, por isso o Volcast não altera as definições do inversor através do hub Modbus. Também deixa de ler o inversor através do hub, pelo que os sensores do inversor do Volcast não mostram valores até lá. Se o Volcast estava a controlar o inversor, também não consegue repor as suas definições: verifique os programas horários (time-of-use) no inversor e reponha-os manualmente. Atualize o Volcast para uma versão compatível com esta versão do Home Assistant e recarregue o Volcast."
+    },
     "ha_modbus_write_entity": {
       "title": "Uma entidade Modbus escreve nos registos controlados pelo Volcast",
       "description": "Estas entidades Modbus no mesmo hub e dispositivo podem escrever nos registos do inversor controlados pelo Volcast (números de registo, ? = registo desconhecido): {entities}. Enquanto estiverem ativas, o Volcast não altera as definições do inversor, para que dois programas não se sobreponham. Desative-as em Definições → Entidades ou remova-as do seu YAML Modbus."

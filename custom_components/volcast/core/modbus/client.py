@@ -64,10 +64,11 @@ OPTIONAL_POLL_S = 300.0
 OPTIONAL_MAX_AGE_S = 3600.0
 OPTIONAL_MAX_FAILURES = 3
 _DEFAULT_TIMEOUT_S = 2.0
-# Transport ze stanem czujników zamiast ramki (hub HA, `read_fresh`): tożsamość ze stanów odświeżonych na
-# to wywołanie. Czujniki tożsamości bywają odpytywane co 3600 s, a sprawdzenie jest rzadkie (start, co godzinę
-# przed sesją zapisów, po zdarzeniu łącza, przy niezgodności co 10 min) — wiek 0 = zawsze odczyt z falownika
-# (jedno `update_entity` na blok), nigdy potwierdzenie słowem sprzed zmiany urządzenia pod adresem.
+# Transport ze stanem czujników zamiast ramki (hub HA, `read_fresh`): tożsamość z czujników odczytanych
+# z magistrali na prośbę wysłaną w tym wywołaniu. Czujniki tożsamości bywają odpytywane co 3600 s, a sprawdzenie
+# jest rzadkie (start, co godzinę przed sesją zapisów, po zdarzeniu łącza, przy niezgodności co 10 min) — wiek 0
+# = zawsze odczyt z falownika (osobne `update_entity` na czujnik), nigdy potwierdzenie słowem sprzed zmiany
+# urządzenia pod adresem.
 IDENTITY_FRESH_MAX_AGE_S = 0.0
 # Najdłuższe czekanie na to odświeżenie (bloki równolegle, wspólny limit). Przy zatrzymaniu sprawdzenie (gdy
 # wypada — co godzinę albo po zdarzeniu łącza) idzie przed odczytem pisarza (5 s) i zapisem trybu neutralnego, w

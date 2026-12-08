@@ -593,6 +593,10 @@
       "title": "Volcast kann den Wechselrichter nicht über die Modbus-Hub-Sensoren steuern",
       "description": "Volcast steuert diesen Wechselrichter über deinen Modbus-Hub in Home Assistant und liest ihn über Rohregister-Sensoren. Einige benötigte Register fehlen oder ihre Sensoren lesen nicht von dem Wechselrichter, auf den Volcast schreibt (gleicher Hub und gleiche Geräteadresse, ein Holding-Register pro Sensor): {registers}. Bis das behoben ist, ändert Volcast keine Wechselrichter-Einstellungen. Ergänze oder korrigiere die Sensoren aus dem Volcast-YAML-Ausschnitt und lade Volcast neu."
     },
+    "ha_modbus_read_proof": {
+      "title": "Volcast kann Modbus-Sensorwerte in dieser Home-Assistant-Version nicht bestätigen",
+      "description": "Volcast steuert diesen Wechselrichter über deinen Modbus-Hub in Home Assistant. Vor dem Schreiben muss es bestätigen, dass jeder Registersensor wirklich vom Wechselrichter gelesen wurde. Diese Home-Assistant-Version lässt das nicht zu, deshalb ändert Volcast keine Wechselrichter-Einstellungen über den Modbus-Hub. Volcast liest den Wechselrichter dann auch nicht mehr über den Hub, daher zeigen die Wechselrichter-Sensoren von Volcast bis dahin keine Werte. Falls Volcast den Wechselrichter gesteuert hat, kann es deine Einstellungen auch nicht zurückgeben: Prüfe die Zeitprogramme (Time-of-Use) am Wechselrichter und stelle sie selbst wieder ein. Aktualisiere Volcast auf eine Version, die diese Home-Assistant-Version unterstützt, und lade Volcast neu."
+    },
     "ha_modbus_write_entity": {
       "title": "Eine Modbus-Entität schreibt in die Register, die Volcast steuert",
       "description": "Diese Modbus-Entitäten am selben Hub und Gerät können in die Wechselrichter-Register schreiben, die Volcast steuert (Registernummern, ? = unbekanntes Register): {entities}. Solange sie aktiv sind, ändert Volcast keine Wechselrichter-Einstellungen, damit sich zwei Programme nicht gegenseitig überschreiben. Deaktiviere sie unter Einstellungen → Entitäten oder entferne sie aus deiner Modbus-YAML."

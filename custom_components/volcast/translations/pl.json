@@ -593,6 +593,10 @@
       "title": "Volcast nie może sterować falownikiem przez czujniki huba Modbus",
       "description": "Volcast steruje tym falownikiem przez hub Modbus w Home Assistancie i odczytuje go z surowych czujników rejestrów. Brakuje części potrzebnych rejestrów albo ich czujniki nie czytają z falownika, do którego Volcast zapisuje (ten sam hub i adres urządzenia, jeden rejestr holding na czujnik): {registers}. Do czasu poprawki Volcast nie zmienia ustawień falownika. Dodaj lub popraw czujniki z fragmentu YAML Volcast, a potem przeładuj Volcast."
     },
+    "ha_modbus_read_proof": {
+      "title": "Volcast nie może potwierdzić odczytów czujników Modbus w tej wersji Home Assistanta",
+      "description": "Volcast steruje tym falownikiem przez hub Modbus w Home Assistancie. Przed zapisem musi potwierdzić, że każdy czujnik rejestru został naprawdę odczytany z falownika. Ta wersja Home Assistanta na to nie pozwala, więc Volcast nie zmienia ustawień falownika przez hub Modbus. Przestaje też odczytywać falownik przez hub, więc czujniki falownika w Volcast nie pokazują do tego czasu żadnych wartości. Jeśli Volcast sterował falownikiem, nie może też przywrócić Twoich ustawień: sprawdź programy taryfowe (czasowe) na falowniku i ustaw je samodzielnie. Zaktualizuj Volcast do wersji obsługującej tę wersję Home Assistanta, a potem przeładuj Volcast."
+    },
     "ha_modbus_write_entity": {
       "title": "Encja Modbus zapisuje rejestry, którymi steruje Volcast",
       "description": "Te encje Modbus na tym samym hubie i urządzeniu mogą zapisywać rejestry falownika, którymi steruje Volcast (numery rejestrów, ? = rejestr nieznany): {entities}. Dopóki są aktywne, Volcast nie zmienia ustawień falownika, żeby dwa programy się nie nadpisywały. Wyłącz je w Ustawienia → Encje albo usuń z konfiguracji YAML Modbus."

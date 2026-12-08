@@ -13,7 +13,7 @@ from custom_components.volcast.control.device_io import DirectIO, EntityIO, Read
 from custom_components.volcast.control.verification import VerificationRunner, default_params, window_schedule
 from custom_components.volcast.core.control.cycle import BLOCKED, DRY_RUN, WRITE, CycleDecision
 from custom_components.volcast.core.control.ladder import (
-    IDLE, RUNNING, STOPPED, VERIFIED, WAITING, Ladder, LadderParams, device_key)
+    IDLE, RUNNING, STOPPED, VERIFIED, WAITING, WRITE_NOT_ATTEMPTED, Ladder, LadderParams, device_key)
 from tests.control.test_executor_direct import (  # noqa: F401 — `issues` to fixture
     DEYE_V, GW_DRAFT, GW_NOW, GW_V, MODE, POWER, SALT, TOU_RAW, Harness, _deye, gw_raw_word, gw_target,
     issues, regs)
@@ -212,6 +212,9 @@ class FakeExecutor:
         self.restores = 0
         self.control_writes = []
         self.control_result = True
+        self.control_results = []                    # kolejne wyniki zapisu kontrolnego; potem `control_result`
+        self.on_control_write = None                 # zdarzenie w trakcie zapisu (np. wybór własnego sterownika)
+        self.halted = False                          # przeładowanie / zatrzymanie HA / wyłączenie / wycofanie
         self.saved = []
         self.migration_ok = False
         self.forced = []
@@ -220,7 +223,10 @@ class FakeExecutor:
         return self.migration_ok
 
     def verification_can_write(self):
-        return self.can_write
+        return self.can_write and not self.halted
+
+    def verification_halted(self):
+        return self.halted
 
     async def async_save_verification(self, record):
         self.verification_record = dict(record)
@@ -229,7 +235,9 @@ class FakeExecutor:
 
     async def async_control_write(self):
         self.control_writes.append(1)
-        return self.control_result
+        if self.on_control_write is not None:
+            self.on_control_write()
+        return self.control_results.pop(0) if self.control_results else self.control_result
 
     def start_verification_window(self, schedule):
         self.window = schedule
@@ -652,6 +660,231 @@ async def test_runner_time_window_profile_is_verified_by_the_control_write(monke
     await env.runner.async_start()
     assert env.state == (4, VERIFIED) and ex.control_writes == [1]
     assert ex.window is None and ex.restores == 0 and env.runner.plan_allowed() is True
+
+
+def tou_env(monkeypatch, results=()):
+    """Runner na profilu okien czasowych (bez okna próbnego): zapis kontrolny kończy drabinę."""
+    io = FakeIO(kind="direct", identity="direct|deye-sg|fp")
+    io.conn = SimpleNamespace(conflict=False)
+    ex = FakeExecutor(io, profile=DEYE_V)
+    ex.control_results = list(results)
+    env = Env(monkeypatch, ex, start=4)
+    env.mono = None                                  # None = zegar monotoniczny idzie razem ze ściennym
+    env.runner = VerificationRunner(
+        SimpleNamespace(data={}), SimpleNamespace(entry_id="e1", options={}), ex,
+        params=ver_mod.default_params(DEYE_V), start_rung=4, salt=SALT, utcnow=env.clock,
+        track_point=lambda hass, action, when: (lambda: None),
+        monotonic=lambda: env.clock.now.timestamp() if env.mono is None else env.mono)
+    return env
+
+
+@pytest.mark.asyncio
+async def test_runner_not_attempted_limit_ignores_a_wall_clock_step(monkeypatch):
+    env = tou_env(monkeypatch)
+    env.ex.control_result = WRITE_NOT_ATTEMPTED
+    env.mono = 1000.0
+    await env.runner.async_start()
+    env.mono = 1060.0
+    await env.step(hours=5)                          # NTP: zegar ścienny przeskakuje o godziny
+    assert env.state == (4, RUNNING) and env.created == []
+    env.mono = 1000.0 + 600.0
+    await env.step(seconds=60)
+    assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == "read_failed"
+
+
+@pytest.mark.asyncio
+async def test_runner_does_not_repeat_the_step_at_once_after_a_not_attempted_control_write(monkeypatch):
+    """Sygnał cyklu w trakcie zapisu prosi o powtórkę kroku; po wyniku „bez próby” powtórka czeka na następny
+    cykl — trzy próby z rzędu trzymałyby zamek wykonawcy trzy razy dłużej."""
+    env = tou_env(monkeypatch)
+    env.ex.control_result = WRITE_NOT_ATTEMPTED
+
+    def signal():
+        env.runner._again = True
+    env.ex.on_control_write = signal
+    await env.runner.async_start()
+    assert env.ex.control_writes == [1] and env.state == (4, RUNNING)
+    await env.step(seconds=60)
+    assert env.ex.control_writes == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_runner_consent_withdrawn_during_the_control_write_stops_as_consent_revoked(monkeypatch):
+    env = tou_env(monkeypatch, [None])               # wykonawca nie wysłał ramki: zgoda cofnięta w trakcie czekania
+
+    def revoke():
+        env.ex.can_write = False
+    env.ex.on_control_write = revoke
+    await env.runner.async_start()
+    assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == "consent_revoked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [None, WRITE_NOT_ATTEMPTED])
+async def test_runner_executor_halted_during_the_control_write_is_not_a_stop(monkeypatch, result):
+    """Przeładowanie, zatrzymanie HA albo rozładunek w trakcie zapisu: nikt nie cofnął zgody i nic nie
+    odczytano źle — szczebel zostaje w toku (bez stopu w rekordzie), zapis pójdzie po wznowieniu."""
+    env = tou_env(monkeypatch, [result])
+
+    def halt():
+        env.ex.halted = True
+    env.ex.on_control_write = halt
+    await env.runner.async_start()
+    assert env.state == (4, RUNNING) and env.runner.ladder.state.stop_reason is None and env.created == []
+    assert env.ex.control_writes == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal_during_write", [False, True])
+async def test_runner_stays_put_for_as_long_as_the_executor_is_halted(monkeypatch, signal_during_write):
+    """Reguła „zatrzymany wykonawca to nie stop” trwa, dopóki trwa zatrzymanie — także w następnym kroku
+    i w powtórce kroku po sygnale cyklu z czasu zapisu: `_can_write()` jest wtedy fałszywe, ale zgody nikt nie
+    cofnął. Bez stopu, bez zgłoszenia, bez pilnego raportu i bez kolejnego zapisu; po wznowieniu zapis idzie."""
+    env = tou_env(monkeypatch, [None])
+    urgent = []
+
+    async def on_urgent():
+        urgent.append(1)
+    env.runner._on_urgent = on_urgent
+
+    def halt():
+        env.ex.halted = True
+        if signal_during_write:
+            env.runner._again = True                 # sygnał cyklu w trakcie zapisu: powtórka kroku od razu
+    env.ex.on_control_write = halt
+    await env.runner.async_start()
+    saved = len(env.ex.saved)
+    for _ in range(3):
+        await env.step(seconds=60)                   # kolejne sygnały, wykonawca nadal zatrzymany
+    assert env.state == (4, RUNNING) and env.runner.ladder.state.stop_reason is None
+    assert env.created == [] and urgent == [] and len(env.ex.saved) == saved
+    assert env.ex.control_writes == [1]              # zatrzymanie, które nie mija, niczego nie wysyła
+    env.ex.halted, env.ex.on_control_write = False, None
+    await env.step(seconds=60)                       # wznowienie (w praktyce: nowy wykonawca po przeładowaniu)
+    assert env.state == (4, VERIFIED) and env.ex.control_writes == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_executor_halt_is_temporary_only_for_freeze_and_stop(make_hass, rtu_tcp_sim, deye_bank, issues):
+    """Wycofany profil i wykonawca wyłączony przy starcie nie mijają same i prawa zapisu naprawdę nie ma —
+    drabina kończy wtedy `consent_revoked` (jak dotąd), a nie czeka."""
+    h = await _deye(make_hass, rtu_tcp_sim).start(raw=TOU_RAW)
+    try:
+        assert h.ex.verification_can_write() and not h.ex.verification_halted()
+        for flag, halted in (("_frozen", True), ("_stopped", True), ("_withdrawn", False), ("_disabled", False)):
+            setattr(h.ex, flag, True)
+            assert h.ex.verification_halted() is halted and not h.ex.verification_can_write(), flag
+            n = len(deye_bank.writes)
+            assert await h.ex.async_control_write() is None and len(deye_bank.writes) == n, flag
+            setattr(h.ex, flag, False)
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_runner_confirmed_control_write_counts_although_the_executor_halted_after_it(monkeypatch):
+    env = tou_env(monkeypatch, [True])
+
+    def halt():
+        env.ex.halted = True
+    env.ex.on_control_write = halt
+    await env.runner.async_start()
+    assert env.state == (4, VERIFIED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after", ["consent_withdrawn", "executor_halted", "nothing"])
+async def test_runner_read_back_mismatch_keeps_its_reason_whatever_happens_next(monkeypatch, after):
+    """Ramka wyszła i odczyt zwrotny był inny: to najważniejszy fakt — nie przykrywa go cofnięta w tych samych
+    sekundach zgoda ani zatrzymanie wykonawcy."""
+    env = tou_env(monkeypatch, [False])
+
+    def then():
+        if after == "consent_withdrawn":
+            env.ex.can_write = False
+        elif after == "executor_halted":
+            env.ex.halted = True
+    env.ex.on_control_write = then
+    await env.runner.async_start()
+    assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == "readback_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_runner_control_write_is_due_only_while_the_rung_runs(monkeypatch):
+    env = tou_env(monkeypatch, [WRITE_NOT_ATTEMPTED, None])
+    seen = []
+    env.ex.on_control_write = lambda: seen.append(env.runner.control_write_due())
+    await env.runner.async_start()
+    assert seen == [True] and env.runner.control_write_due()
+    await env.step(seconds=60)                       # wysłany bez potwierdzenia — stop
+    assert env.state == (4, STOPPED) and not env.runner.control_write_due()
+
+
+@pytest.mark.asyncio
+async def test_runner_control_write_not_attempted_retries_next_cycle_without_a_stop(monkeypatch):
+    """Hub bez świeżego bloku programów: żadna ramka nie wyszła — szczebel 4 zostaje w toku i ponawia w kroku
+    po następnym cyklu wykonawcy; udany zapis kończy drabinę bez stopu po drodze."""
+    env = tou_env(monkeypatch, [WRITE_NOT_ATTEMPTED, WRITE_NOT_ATTEMPTED])
+    await env.runner.async_start()
+    assert env.state == (4, RUNNING) and env.ex.control_writes == [1]
+    await env.step(seconds=60)
+    assert env.state == (4, RUNNING) and env.ex.control_writes == [1, 1]
+    assert env.runner.ladder.state.stop_reason is None and env.created == [] and env.ex.restores == 0
+    await env.step(seconds=60)
+    assert env.state == (4, VERIFIED) and env.ex.control_writes == [1, 1, 1]
+    assert env.created == [] and env.ex.restores == 0 and env.runner.plan_allowed() is True
+
+
+@pytest.mark.asyncio
+async def test_runner_control_write_not_attempted_for_ten_minutes_stops_with_read_failed(monkeypatch):
+    env = tou_env(monkeypatch)
+    env.ex.control_result = WRITE_NOT_ATTEMPTED
+    await env.runner.async_start()
+    for _ in range(9):
+        await env.step(seconds=60)
+        assert env.state == (4, RUNNING) and env.created == []
+    await env.step(seconds=60)                       # 10 min od pierwszego wyniku „bez próby”
+    assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == "read_failed"
+    assert [i for i, _ in env.created] == [f"{ISSUE_VERIFICATION_STOPPED}_e1"]
+    assert len(env.ex.control_writes) == 11
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent, reason", [(None, "read_failed"), (False, "readback_mismatch")])
+async def test_runner_sent_control_write_stops_at_once_also_after_a_not_attempted_one(monkeypatch, sent, reason):
+    env = tou_env(monkeypatch, [WRITE_NOT_ATTEMPTED, sent])
+    await env.runner.async_start()
+    assert env.state == (4, RUNNING)
+    await env.step(seconds=60)
+    assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == reason
+    assert env.ex.control_writes == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [WRITE_NOT_ATTEMPTED, None])
+async def test_runner_own_controller_chosen_during_the_control_write_is_not_a_stop(monkeypatch, result):
+    env = tou_env(monkeypatch, [result])
+
+    def park():
+        env.ex.plan_only = True
+    env.ex.on_control_write = park
+    await env.runner.async_start()
+    assert env.state == (4, RUNNING) and env.runner.ladder.state.stop_reason is None and env.created == []
+
+
+@pytest.mark.asyncio
+async def test_runner_control_write_waiting_for_the_link_is_not_limited_by_the_retry_timeout(monkeypatch):
+    """Łącze niegotowe (tożsamość niepotwierdzona): szczebel 4 czeka bez wywołania zapisu i bez limitu, jak
+    dotąd — limit 10 min liczy tylko wyniki „bez próby” z wykonawcy."""
+    env = tou_env(monkeypatch)
+    env.ex.io.identity_ok = False
+    await env.runner.async_start()
+    for _ in range(30):
+        await env.step(seconds=60)
+    assert env.state == (4, RUNNING) and env.ex.control_writes == [] and env.created == []
+    env.ex.io.identity_ok = True
+    await env.step(seconds=60)
+    assert env.state == (4, VERIFIED)
 
 
 @pytest.mark.asyncio

@@ -222,7 +222,7 @@ async def test_owner_taking_the_switch_during_an_unfinished_handback_clears_the_
     # Prawdziwe `_run_tou_restore`: właściciel włączył harmonogram sam (włącznik inny niż nasz ostatni zapis),
     # programy nadal odrzucane — włącznik jest jego, więc zgłoszenie znika, a powrót programów trwa.
     del ex._run_tou_restore
-    ex._restore = lambda rd: ex._restore_tou(SimpleNamespace(source=SimpleNamespace(device={})))
+    ex._restore = lambda rd, **_kw: ex._restore_tou(SimpleNamespace(source=SimpleNamespace(device={})))
     ex._state.tou_written = {"tou_enabled": 0.0}
     ex._tou_target = lambda snap: {"tou_enabled": 0.0}
     ex._record_tou_restore = lambda report, end: None

@@ -593,6 +593,10 @@
       "title": "Volcast nu poate controla invertorul prin senzorii hub-ului Modbus",
       "description": "Volcast controlează acest invertor prin hub-ul Modbus din Home Assistant și îl citește din senzori de registre brute. Lipsesc unele registre necesare sau senzorii lor nu citesc de la invertorul în care scrie Volcast (același hub și aceeași adresă de dispozitiv, un registru holding per senzor): {registers}. Până la remediere, Volcast nu schimbă setările invertorului. Adaugă sau corectează senzorii din fragmentul YAML Volcast, apoi reîncarcă Volcast."
     },
+    "ha_modbus_read_proof": {
+      "title": "Volcast nu poate confirma citirile senzorilor Modbus în această versiune de Home Assistant",
+      "description": "Volcast controlează acest invertor prin hub-ul Modbus din Home Assistant. Înainte de a scrie, trebuie să confirme că fiecare senzor de registru a fost citit cu adevărat de la invertor. Această versiune de Home Assistant nu permite confirmarea, așa că Volcast nu modifică setările invertorului prin hub-ul Modbus. De asemenea, nu mai citește invertorul prin hub, așa că senzorii invertorului din Volcast nu afișează valori până atunci. Dacă Volcast controla invertorul, nu poate nici să îți restabilească setările: verifică programele orare (time-of-use) de pe invertor și setează-le tu înapoi. Actualizează Volcast la o versiune care acceptă această versiune de Home Assistant, apoi reîncarcă Volcast."
+    },
     "ha_modbus_write_entity": {
       "title": "O entitate Modbus scrie în registrele controlate de Volcast",
       "description": "Aceste entități Modbus de pe același hub și dispozitiv pot scrie în registrele invertorului controlate de Volcast (numere de registru, ? = registru necunoscut): {entities}. Cât timp sunt active, Volcast nu schimbă setările invertorului, ca două programe să nu se suprascrie. Dezactivează-le din Setări → Entități sau elimină-le din YAML-ul Modbus."

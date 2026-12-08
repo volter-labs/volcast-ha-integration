@@ -42,7 +42,7 @@ import logging
 import math
 import time
 from datetime import timedelta
-from typing import Awaitable, Callable, Iterable, Mapping
+from typing import Awaitable, Callable, Iterable, Mapping, NamedTuple
 
 import homeassistant.util.dt as dt_util
 from homeassistant.core import callback
@@ -63,7 +63,7 @@ from ..core.transports.base import (
     ModbusException, RequestTimeout, TransportConfig, TransportError, TransportStats, check_target, validate_config)
 from ..core.transports.factory import make_transport
 from ..core.transports.ha_modbus import (HA_MODBUS_KIND, HaModbusConfig, HaModbusTransport, modbus_entity_device,
-                                         modbus_writer_registers)
+                                         modbus_writer_registers, read_proof_unavailable)
 from ..core.transports.ha_modbus_map import MapReport, build_register_map
 from .work_mode import WorkModeTracker, classify_direct
 
@@ -91,12 +91,60 @@ TIMEOUT_STREAK = 3
 _RECONNECT_CREDIT_MAX = 3
 RESOLVE_TIMEOUT_S = 2.0
 FRESH_WAIT_S = 10.0                 # powrót czeka na odpytywanie w toku najwyżej tyle
-TOU_FRESH_MAX_AGE_S = 10.0          # hub: słowa programów przed zapisem planu/powrotem — nie starsze niż tyle
-# hub: odświeżenie słów programów (update_entity) — najwyżej tyle. Hub odpytuje ~25 czujników programów po jednym;
-# wolna bramka RS485 (np. 150 ms przerwy między zapytaniami) potrzebuje ok. 5 s — 2× zapasu. Z czekaniem na
-# odpytywanie w toku (`fresh_wait_s`) cykl wykonawcy wydłuża się najwyżej o ok. 20 s (< `EXECUTOR_INTERVAL_S`).
+# hub: odświeżenie słów programów (okna czasowe) przed zapisem planu, zapisem kontrolnym i powrotem. Dwie nastawy
+# idą zawsze RAZEM (`TouRefresh`): próg wieku — czujnik bez odczytu NA NASZĄ PROŚBĘ wysłaną najwyżej tyle sekund
+# temu dostaje prośbę (`update_entity`, osobną na czujnik; własne odpytywanie huba się nie liczy — transport,
+# „Dowód odczytu”) — i czekanie na skutek.
+#
+# Poza cyklem wykonawcy — domyślnie (powrót przez `async_restore_now`: wyłączenie i usunięcie wpisu, zmiana
+# sterownika, wycofanie profilu): prosimy o czujniki bez takiego odczytu z ostatnich 10 s — w praktyce o
+# wszystkie, chyba że cykl odczytał je przed chwilą — i czekamy najwyżej 10 s. Te ścieżki nie mogą się wydłużać.
+TOU_FRESH_MAX_AGE_S = 10.0
 TOU_FRESH_TIMEOUT_S = 10.0
+# W działającym cyklu wykonawcy (zapis planu, zapis kontrolny drabiny, powrót w cyklu) — podawane jawnie.
+# Próg 0 = prośba o WSZYSTKIE czujniki programów: żadne słowo nie wchodzi w czekanie już kilka sekund stare, żeby
+# potem przekroczyć próg decyzji na hubie, który jest tylko zajęty (czujnik odpytany 8 s przed prośbą i 15 s
+# odświeżania reszty dawałyby słowo sprzed 23 s — przy odpytywaniu zgranym z cyklem 60 s co cykl). Koszt: najwyżej
+# ~25 odczytów więcej, tylko gdy cykl ma zapis do wykonania (cykl bez zapisu niczego nie odświeża).
+# Hub odpytuje czujniki po jednym, w kolejce z resztą czujników użytkownika: sama bramka RS485 (150 ms przerwy
+# między zapytaniami) to ok. 5 s, ale przy ruchu ok. 3 zapytań/s od innych czujników odświeżenie trwa 10–19 s.
+# Czekanie 30 s NIE oznacza 30 s na odświeżenie: od odczytu pierwszego czujnika do decyzji jest najwyżej
+# `TOU_DECISION_MAX_AGE_S`; reszta czekania pokrywa tylko kolejkę huba PRZED pierwszym odczytem.
+# Zamki: z czekaniem na odpytywanie w toku (`fresh_wait_s`) JEDNO odświeżenie trzyma zamek wykonawcy i
+# `_poll_lock` najwyżej ok. 40 s (wersja z jednym limitem 10 s: ok. 20 s). Przebieg cyklu może odświeżać dwa
+# razy (zapis planu, a po przerwanej sekwencji zapisów powrót): najwyżej ok. 80 s czekania na hub plus czas
+# samych zapisów. Zamek wykonawcy jest brany na przebieg, nie na całą pętlę powtórek, więc tyle czeka najwyżej
+# kolejny w kolejce — powrót poza cyklem (`async_restore_now`, bez limitu czekania) — plus ok. 40 s, gdy przed
+# nim czekał zapis kontrolny drabiny. Dawniej pętla trzymała zamek przez do 3 przebiegów po dwa odświeżenia
+# (ok. 120 s plus zapisy trzech przebiegów). Przebieg, którego odświeżenie się nie udało, nie powtarza się
+# od razu (`_tou_refresh_failed`). Zatrzymanie i rozładunek czekają najwyżej `STOP_WRITE_TIMEOUT_S` — tak jak
+# dotąd.
+TOU_FRESH_CYCLE_MAX_AGE_S = 0.0
+TOU_FRESH_CYCLE_TIMEOUT_S = 30.0
+# hub: najstarszy potwierdzony odczyt słów programów w chwili zwrotu `async_read_tou_fresh` (czyli decyzji
+# wykonawcy), w obu trybach. Tyle samo, ile dawał dawny pojedynczy limit (10 s wieku w chwili prośby + 10 s
+# czekania) — dłuższe czekanie NIE wydłuża okna, w którym zmiana właściciela na falowniku nie jest jeszcze
+# widoczna w słowach. Hub, który odświeża czujniki programów dłużej niż tyle od pierwszego do ostatniego, nie
+# daje odczytu (brak zapisu, ponowienie w następnym cyklu). Liczone od KOŃCA naszej prośby o czujnik (transport,
+# „Dowód odczytu”), nie od stempla stanu: samo słowo może być starsze o czas jednej transakcji huba, a gwarancja
+# ma wyjątki opisane w transporcie (połknięty błąd odpytania w HA razem z innym zapisem stanu).
+TOU_DECISION_MAX_AGE_S = 20.0
+
+
+class TouRefresh(NamedTuple):
+    """Nastawy odświeżenia słów programów — para, żeby próg wieku i czekanie nie rozjechały się u wołających."""
+    max_age_s: float
+    timeout_s: float
+
+
+TOU_REFRESH_DEFAULT = TouRefresh(TOU_FRESH_MAX_AGE_S, TOU_FRESH_TIMEOUT_S)
+TOU_REFRESH_CYCLE = TouRefresh(TOU_FRESH_CYCLE_MAX_AGE_S, TOU_FRESH_CYCLE_TIMEOUT_S)
 HUB_MAP = "ha_modbus_map"           # odmowa: mapa czujników huba nie pokrywa bloków odczytu profilu
+# Odmowa: w tej wersji HA nie da się dowieść odczytu magistrali czujników huba (brak flagi kolejki odpytań encji —
+# transport `ha_modbus`, „Dowód odczytu”). Bez dowodu żaden zapis ani powrót nie przeszedłby odczytu przed
+# zapisem, więc nie zaczynamy sterowania (i nie przejmujemy falownika) wcale; zgłoszenie w Naprawach mówi też
+# właścicielowi falownika, którym już sterowaliśmy, żeby swoje nastawy przywrócił sam.
+HUB_PROOF = "ha_modbus_read_proof"
 HUB_WRITER_ISSUE = "ha_modbus_write_entity"  # zgłoszenie: encje zapisu `modbus` na naszych rejestrach
 HUB_SERVICE_WRITE = "modbus_service_write"   # przyczyna kolizji: obce wywołanie usługi zapisu na naszym hubie
 HUB_DEFAULT_SCAN_S = 60.0           # odpytywanie czujników huba, gdy nie da się go ustalić
@@ -321,6 +369,8 @@ class DirectConnection:
         self._map_issue = f"ha_modbus_map_{getattr(entry, 'entry_id', '')}"
         self._writer_issue = f"ha_modbus_write_entity_{getattr(entry, 'entry_id', '')}"
         self._map_issue_open = False
+        self._proof_issue = f"{HUB_PROOF}_{getattr(entry, 'entry_id', '')}"
+        self._proof_issue_open = False
         self._writer_issue_open = False
         self._clock = clock
         self._utcnow = utcnow
@@ -595,6 +645,13 @@ class DirectConnection:
             self._refuse(HUB_MAP, "the modbus hub sensors do not cover the inverter profile registers")
             return
         self._sync_map_issue(report)
+        unprovable = read_proof_unavailable(self._hass, report.registers.values())
+        self._sync_proof_issue(unprovable)
+        if unprovable:
+            await self._release()
+            self._refuse(HUB_PROOF, "this Home Assistant version does not let Volcast confirm that the modbus hub "
+                                    "sensors were read from the inverter (entity update queue flag missing)")
+            return
         self._optional_off = frozenset(report.optional_missing)
         try:
             cfg = HaModbusConfig(hub=str(self.target.get("hub")), device_address=int(self.target.get("unit_id")),
@@ -657,6 +714,18 @@ class DirectConnection:
         except Exception as err:  # noqa: BLE001 — zgłoszenie nie psuje połączenia
             _LOGGER.debug("Volcast modbus hub issue update failed: %s", type(err).__name__)
 
+    def _sync_proof_issue(self, unprovable: bool) -> None:
+        """Zgłoszenie w Naprawach: odczytu czujników huba nie da się dowieść w tej wersji HA (bez powtórzeń)."""
+        try:
+            if unprovable and not self._proof_issue_open:
+                ir.async_create_issue(self._hass, DOMAIN, self._proof_issue, is_fixable=False, severity=_WARNING,
+                                      translation_key=HUB_PROOF)
+            elif not unprovable and self._proof_issue_open:
+                ir.async_delete_issue(self._hass, DOMAIN, self._proof_issue)
+            self._proof_issue_open = unprovable
+        except Exception as err:  # noqa: BLE001 — zgłoszenie nie psuje połączenia
+            _LOGGER.debug("Volcast modbus hub issue update failed: %s", type(err).__name__)
+
     def _sync_map_issue(self, report: MapReport | None) -> None:
         """Adresy i przyczyny (bez entity_id) — co poprawić w czujnikach."""
         if report is None or report.ok:
@@ -716,6 +785,7 @@ class DirectConnection:
             except Exception:  # noqa: BLE001
                 pass
         self._sync_issue(self._map_issue, "_map_issue_open", HUB_MAP, None)
+        self._sync_proof_issue(False)
         self._sync_issue(self._writer_issue, "_writer_issue_open", HUB_WRITER_ISSUE, None)
         if self._unsub_timer is not None:
             try:
@@ -798,23 +868,41 @@ class DirectConnection:
             self._poll_lock.release()
         return self.reading if fresh(self.reading) else None
 
-    async def async_read_tou_fresh(self) -> DirectReading | None:
-        """Hub HA: odczyt, w którym słowa zapisu sterowania (okna czasowe: programy i włącznik) pochodzą ze
-        stanów czujników odświeżonych tuż przed nim — czujniki programów bywają odpytywane rzadko, a wiek obrazu
-        (`at_mono`) liczy tylko telemetria. Próg `TOU_FRESH_MAX_AGE_S` dotyczy KAŻDEGO ciągłego bloku w chwili
-        jego sprawdzenia (bloki czekają równolegle), więc słowa najwcześniej gotowego bloku mają w chwili `_poll`
-        najwyżej ok. `TOU_FRESH_MAX_AGE_S + TOU_FRESH_TIMEOUT_S`; zapisane przez nas rejestry są zawsze po zapisie. Pod `_poll_lock` (nie przeplata się z odpytywaniem):
-        najpierw `read_fresh` każdego ciągłego bloku tych słów (równolegle — jedno `update_entity` na blok
-        nieświeżych czujników, wspólny limit `TOU_FRESH_TIMEOUT_S`), potem zwykły odczyt stanu (`_poll`):
-        obraz huba to stany czujników, więc zawiera już odświeżone słowa (albo nowsze), a reszta odczytu
-        (tożsamość, telemetria) przechodzi te same sprawdzenia co odpytywanie.
+    async def async_read_tou_fresh(self, *, max_age_s: float = TOU_FRESH_MAX_AGE_S,
+                                   timeout_s: float = TOU_FRESH_TIMEOUT_S) -> DirectReading | None:
+        """Hub HA: odczyt, w którym słowa zapisu sterowania (okna czasowe: programy i włącznik) pochodzą
+        z czujników odczytanych z magistrali na naszą prośbę tuż przed nim — czujniki programów bywają
+        odpytywane rzadko, a wiek obrazu
+        (`at_mono`) liczy tylko telemetria. Pod `_poll_lock` (nie przeplata się z odpytywaniem):
+
+        1. `read_fresh` każdego ciągłego bloku tych słów (równolegle — osobne `update_entity` dla każdego
+           czujnika bez odczytu na naszą prośbę wysłaną najwyżej `max_age_s` temu; 0 = wszystkie; wspólne
+           czekanie `timeout_s`);
+        2. zwykły odczyt stanu (`_poll`): obraz huba to stany czujników, więc zawiera już odświeżone słowa (albo
+           nowsze), a reszta odczytu (tożsamość, telemetria) przechodzi te same sprawdzenia co odpytywanie;
+        3. próg wieku w chwili zwrotu: koniec najstarszego potwierdzonego odczytu tych czujników
+           (`refreshed_at_mono` — własna prośba doprowadzona do końca, nie stempel stanu), zmierzony PRZED
+           odczytem stanu (późniejszy odczyt czujnika może tylko odmłodzić słowo, nigdy dowód słowa już
+           wziętego do obrazu), nie może być w chwili zwrotu starszy niż `TOU_DECISION_MAX_AGE_S`. Po tym
+           sprawdzeniu nie ma już `await` — wołający decyduje na słowach odczytanych z magistrali najwyżej tyle
+           temu (z dokładnością do jednej transakcji huba i wyjątków z opisu transportu); zapisane przez nas
+           rejestry są zawsze po zapisie.
+
+        `max_age_s` i `timeout_s` zmieniają tylko to, o które czujniki prosimy i jak długo czekamy na hub, nigdy
+        to, jak stare słowa przechodzą (punkt 3 jest wspólny). Domyślne — powrót poza cyklem; działający cykl
+        wykonawcy podaje obie naraz (`TOU_REFRESH_CYCLE`): prośba o wszystkie czujniki i dłuższe czekanie. Na
+        samo odświeżenie — od odczytu pierwszego czujnika do zwrotu — jest wtedy i tak najwyżej
+        `TOU_DECISION_MAX_AGE_S`; dłuższe czekanie pokrywa tylko kolejkę huba przed pierwszym odczytem.
 
         None = nie hub, połączenie nieczynne, odpytywanie w toku dłużej niż `fresh_wait_s`, słowa nieodświeżone
-        w czasie albo odczyt stanu nieudany — wołający nie decyduje wtedy o zapisie programów."""
+        w czasie, za stare w chwili zwrotu albo odczyt stanu nieudany — wołający nie decyduje wtedy o zapisie
+        programów."""
         if not self.hub_mode or self._stopped or self._refused is not None or self.client is None:
             return None
-        read_fresh = getattr(self.client.transport, "read_fresh", None)
-        if not callable(read_fresh):
+        transport = self.client.transport
+        read_fresh = getattr(transport, "read_fresh", None)
+        refreshed_at_mono = getattr(transport, "refreshed_at_mono", None)
+        if not callable(read_fresh) or not callable(refreshed_at_mono):
             return None
         runs = plan_blocks(write_addresses(self.profile), max_count=_U16_WORDS, max_gap=0)
         if not runs:
@@ -826,23 +914,40 @@ class DirectConnection:
         try:
             if self._stopped or self.client is None:
                 return None
+            started, sent = self._clock(), getattr(transport, "refreshes_sent", 0)
             results = await asyncio.gather(
-                *(read_fresh(addr, n, max_age_s=TOU_FRESH_MAX_AGE_S, timeout_s=TOU_FRESH_TIMEOUT_S)
+                *(read_fresh(addr, n, max_age_s=max_age_s, timeout_s=timeout_s)
                   for addr, n in runs), return_exceptions=True)
+            # do oceny progu wieku na instalacji: ile czujników, o ile proszono, ile trwało (same liczby)
+            sensors, took = sum(n for _addr, n in runs), self._clock() - started
+            sent = getattr(transport, "refreshes_sent", 0) - sent
             failed = [r for r in results if isinstance(r, BaseException)]
             if failed:
                 for err in failed:
                     if isinstance(err, asyncio.CancelledError):
                         raise err
-                _LOGGER.debug("Volcast direct program refresh failed: %s", type(failed[0]).__name__)
+                _LOGGER.debug("Volcast direct program refresh failed: %s (%d sensors, %d asked, %.1f s)",
+                              type(failed[0]).__name__, sensors, sent, took)
                 return None
             before = self.reading
             if self._stopped:
                 return None
+            # najstarszy potwierdzony odczyt tych słów TERAZ — odczyt stanu niżej bierze te same stany albo nowsze;
+            # zmierzony po nim wziąłby dowód odczytu, którego słowa w obrazie jeszcze nie ma
+            oldest = refreshed_at_mono(a for addr, n in runs for a in range(addr, addr + n))
             await self._poll_in_task()
             reading = self.reading
             # `_poll` zostawia poprzedni odczyt przy błędzie — tylko NOWY odczyt niesie odświeżone słowa
-            return reading if reading is not None and reading is not before else None
+            if reading is None or reading is before:
+                return None
+            age = self._clock() - oldest if oldest is not None else None
+            if age is None or not age <= TOU_DECISION_MAX_AGE_S:
+                _LOGGER.debug("Volcast direct program words too old for a decision (%s s; %d sensors, %d asked, "
+                              "refresh %.1f s)", "?" if age is None else round(age), sensors, sent, took)
+                return None
+            _LOGGER.debug("Volcast direct program refresh: %d sensors, %d asked, %.1f s; oldest read %.1f s "
+                          "before the decision", sensors, sent, took, age)
+            return reading
         finally:
             self._poll_lock.release()
 

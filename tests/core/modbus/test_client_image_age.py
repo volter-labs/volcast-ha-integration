@@ -55,7 +55,7 @@ async def test_fully_refreshed_image_is_as_young_as_its_oldest_sensor():
     # bloki telemetrii planu huba (bez dziur); bloki samych słów zapisu wieku nie liczą
     polled = [a for b in read_plan(DEYE, max_gap=0) if not write_only(b, write_addresses(DEYE))
               for a in range(b[0], b[0] + b[1])]
-    first = min(inv.hass.states.get(inv.entities[a]).last_updated for a in polled)
+    first = min(inv.hass.states.get(inv.entities[a]).last_reported for a in polled)
     r = await client.read_state()
     age = (inv.utcnow() - first).total_seconds()
     assert r.at_mono == pytest.approx(clock.now - age, abs=1e-6)
