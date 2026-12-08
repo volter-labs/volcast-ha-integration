@@ -65,11 +65,12 @@ właściciela, bez składania bitów).
 
 Hub Home Assistanta (`ha_modbus`) nie czyta ramką, tylko stan czujnika, który bywa odpytywany co kilka minut.
 Dlatego odczyt przed zapisem — dla każdego zapisu: planu, powrotu do bazy, wyłączenia harmonogramu i zapisu
-warunkowego `only_from` — czyta słowa ze stanów nie starszych niż `PRE_WRITE_MAX_AGE_S` (`read_fresh`;
-starszy czujnik dostaje jedno `update_entity`, czekanie najwyżej `PRE_WRITE_REFRESH_TIMEOUT_S`). Wymaganie
-żyje tylko w tym wywołaniu (równoległe odpytanie cyklu go nie zdejmie). Brak świeżego stanu → ERROR, nic nie
-wysłano, bez ponowień odczytu. Odczyt zwrotny świeżości nie żąda: transport sam czeka na stan stemplowany
-po zapisie.
+warunkowego `only_from` — czyta słowa z czujników odczytanych z magistrali na naszą prośbę wysłaną najwyżej
+`PRE_WRITE_MAX_AGE_S` temu (`read_fresh`; czujnik bez takiego odczytu dostaje `update_entity`, czekanie najwyżej
+`PRE_WRITE_REFRESH_TIMEOUT_S`). Stempel stanu z własnego odpytywania huba dowodem odczytu nie jest (transport
+`ha_modbus`, „Dowód odczytu”). Wymaganie żyje tylko w tym wywołaniu (równoległe odpytanie cyklu go nie zdejmie).
+Brak takiego odczytu → ERROR, nic nie wysłano, bez ponowień odczytu. Odczyt zwrotny świeżości nie żąda:
+transport sam czeka na odczyt z prośby wysłanej po zapisie.
 
 Ponowną wysyłkę (tylko UDP, przy całkowitej ciszy) i reset kanału po przekroczeniu czasu
 robi transport — odczyt zwrotny (i każde jego ponowienie) idzie świeżym kanałem. Odczyt
@@ -124,10 +125,12 @@ READ_RETRY_FALLBACK_S = 1.1            # transport nieznany: ≥ domyślne backo
 _RECONNECT_MARGIN_S = 0.1              # zapas ponad czekanie transportu strumieniowego
 # Ponowne odczyty zwrotne po odczekaniu, zanim wartość sprzed zapisu stanie się odmową.
 READBACK_SETTLE_READS = 2
-# Transport ze stanem czujników zamiast ramki (hub HA, `read_fresh`): słowo przed zapisem ze stanu nie
-# starszego niż tyle sekund. Czujnik programu bywa odpytywany co 300 s — bez wymuszenia odczyt-modyfikacja-
+# Transport ze stanem czujników zamiast ramki (hub HA, `read_fresh`): słowo przed zapisem z odczytu magistrali
+# na naszą prośbę wysłaną najwyżej tyle sekund temu (np. przez odświeżenie bloku programów tuż przed decyzją);
+# inaczej czujnik dostaje prośbę. Czujnik programu bywa odpytywany co 300 s — bez wymuszenia odczyt-modyfikacja-
 # zapis złożyłby słowo sprzed zmiany właściciela (jego bity nadpisane), a zapis warunkowy powrotu
-# rozstrzygałby na starej wartości. 10 s: dłużej niż jedno odpytanie huba, krócej niż reakcja człowieka.
+# rozstrzygałby na starej wartości. 10 s: dłużej niż jedno odpytanie huba, krócej niż reakcja człowieka. Po
+# odświeżeniu dłuższym niż 10 s (zajęty hub) każda ramka prosi o swój czujnik jeszcze raz — jedna transakcja.
 PRE_WRITE_MAX_AGE_S = 10.0
 # Najdłuższe czekanie na to odświeżenie (osobno od `readback_timeout_s` odczytu zwrotnego, 65 s). Hub HA
 # obsługuje `update_entity` pod swoim zamkiem: jeden odczyt to ułamek sekundy, kolejka czujników — kilka
@@ -535,8 +538,9 @@ class RegisterWriter:
         return first
 
     async def _read_fresh(self, w: RegisterWrite, read_fresh) -> int:
-        """Słowa klucza ze stanów czujników nie starszych niż `PRE_WRITE_MAX_AGE_S` (transport sam prosi
-        o odświeżenie i czeka najwyżej `PRE_WRITE_REFRESH_TIMEOUT_S`). Wymaganie należy do tego wywołania —
+        """Słowa klucza z czujników odczytanych z magistrali na naszą prośbę wysłaną najwyżej
+        `PRE_WRITE_MAX_AGE_S` temu (transport sam prosi o odpytanie i czeka najwyżej
+        `PRE_WRITE_REFRESH_TIMEOUT_S`). Wymaganie należy do tego wywołania —
         równoległe odpytanie cyklu go nie zdejmie. Każdy błąd, także `RequestTimeout`, jest ostateczny dla
         klucza (ERROR, nic nie wysłano): czekanie już było w transporcie, a ponowienie wydłużyłoby
         zatrzymanie ponad budżet; następny cykl spróbuje znowu."""

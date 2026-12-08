@@ -92,12 +92,13 @@ _RECONNECT_CREDIT_MAX = 3
 RESOLVE_TIMEOUT_S = 2.0
 FRESH_WAIT_S = 10.0                 # powrót czeka na odpytywanie w toku najwyżej tyle
 # hub: odświeżenie słów programów (okna czasowe) przed zapisem planu, zapisem kontrolnym i powrotem. Dwie nastawy
-# idą zawsze RAZEM (`TouRefresh`): próg wieku stanu w chwili prośby (czujnik ze stanem starszym dostaje
-# `update_entity`) i czekanie na skutek.
+# idą zawsze RAZEM (`TouRefresh`): próg wieku — czujnik bez odczytu NA NASZĄ PROŚBĘ wysłaną najwyżej tyle sekund
+# temu dostaje prośbę (`update_entity`, osobną na czujnik; własne odpytywanie huba się nie liczy — transport,
+# „Dowód odczytu”) — i czekanie na skutek.
 #
 # Poza cyklem wykonawcy — domyślnie (powrót przez `async_restore_now`: wyłączenie i usunięcie wpisu, zmiana
-# sterownika, wycofanie profilu): prosimy tylko o czujniki starsze niż 10 s i czekamy najwyżej 10 s. Te ścieżki
-# nie mogą się wydłużać.
+# sterownika, wycofanie profilu): prosimy o czujniki bez takiego odczytu z ostatnich 10 s — w praktyce o
+# wszystkie, chyba że cykl odczytał je przed chwilą — i czekamy najwyżej 10 s. Te ścieżki nie mogą się wydłużać.
 TOU_FRESH_MAX_AGE_S = 10.0
 TOU_FRESH_TIMEOUT_S = 10.0
 # W działającym cyklu wykonawcy (zapis planu, zapis kontrolny drabiny, powrót w cyklu) — podawane jawnie.
@@ -842,12 +843,14 @@ class DirectConnection:
 
     async def async_read_tou_fresh(self, *, max_age_s: float = TOU_FRESH_MAX_AGE_S,
                                    timeout_s: float = TOU_FRESH_TIMEOUT_S) -> DirectReading | None:
-        """Hub HA: odczyt, w którym słowa zapisu sterowania (okna czasowe: programy i włącznik) pochodzą ze
-        stanów czujników odświeżonych tuż przed nim — czujniki programów bywają odpytywane rzadko, a wiek obrazu
+        """Hub HA: odczyt, w którym słowa zapisu sterowania (okna czasowe: programy i włącznik) pochodzą
+        z czujników odczytanych z magistrali na naszą prośbę tuż przed nim — czujniki programów bywają
+        odpytywane rzadko, a wiek obrazu
         (`at_mono`) liczy tylko telemetria. Pod `_poll_lock` (nie przeplata się z odpytywaniem):
 
-        1. `read_fresh` każdego ciągłego bloku tych słów (równolegle — jedno `update_entity` na blok czujników
-           ze stanem starszym niż `max_age_s` w chwili prośby; 0 = wszystkie; wspólne czekanie `timeout_s`);
+        1. `read_fresh` każdego ciągłego bloku tych słów (równolegle — osobne `update_entity` dla każdego
+           czujnika bez odczytu na naszą prośbę wysłaną najwyżej `max_age_s` temu; 0 = wszystkie; wspólne
+           czekanie `timeout_s`);
         2. zwykły odczyt stanu (`_poll`): obraz huba to stany czujników, więc zawiera już odświeżone słowa (albo
            nowsze), a reszta odczytu (tożsamość, telemetria) przechodzi te same sprawdzenia co odpytywanie;
         3. próg wieku w chwili zwrotu: koniec najstarszego potwierdzonego odczytu tych czujników
