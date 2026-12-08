@@ -77,8 +77,12 @@ dostaje prośbę; brak dowodu do terminu `timeout_s` (od wywołania) → `Reques
 zapisany po bazie; nadal nieżywy w terminie → `RegisterNotLive` (bez licznika przekroczeń czasu łącza). Czujnik
 bez wartości (`unavailable` po błędzie odpytania, `unknown`) tak samo, z prośbą najwyżej raz na
 `FRESH_NO_VALUE_REFRESH_S` na czujnik (wcześniej — `MissingRegister` od razu); nadal bez wartości w terminie →
-`MissingRegister`. Wymaganie i termin żyją tylko w tym wywołaniu; dowody i prośby w toku są wspólne dla
-wszystkich odczytów transportu (tożsamość, blok programów, odczyt przed zapisem, odczyt zwrotny).
+`MissingRegister`. Czekanie do terminu jest dla czujnika, którego prośba jeszcze trwa albo stoi w kolejce HA;
+czujnik, który w tym wywołaniu nie może już dostać dowodu (prośba skończona, a on nadal nieżywy albo bez
+wartości; wyczerpane `REFRESH_TRIES`; flaga kolejki HA nie do odczytania), kończy wywołanie od razu tym samym
+błędem — wołający trzyma w tym czasie zamki. Wymaganie i termin żyją tylko w tym wywołaniu; dowody i prośby w
+toku są wspólne dla wszystkich odczytów transportu (tożsamość, blok programów, odczyt przed zapisem, odczyt
+zwrotny).
 
 WARUNEK mapy: wyłącznie czujniki bazowe platformy `modbus` (`sensor.*`), jeden na rejestr, które same
 czytają swój rejestr przez hub. Czujniki `slave_count`/`virtual_count` (`SlaveSensor`, encja koordynatora)
@@ -671,7 +675,9 @@ class HaModbusTransport:
                 self.stats.consecutive_timeouts = 0
                 return words
             now = self._clock()
-            if now >= deadline:
+            # termin albo czujnik, który w tym wywołaniu już nie może dać świeżego słowa (`_hopeless`; nie przy
+            # pierwszym obiegu — prośby jeszcze nie wyszły): nie trzymamy wołającego (i jego zamków) do terminu
+            if now >= deadline or (refresh_asked and self._hopeless(stale, asked, final=(*cold, *valueless))):
                 # brak wartości / czujnik nieżywy — klasy błędów zwykłego odczytu, nie przekroczenie czasu łącza
                 if valueless:
                     raise MissingRegister(valueless)
@@ -695,6 +701,8 @@ class HaModbusTransport:
             # prośba skończyła się bez dowodu): kolejna; nieżywe i bez wartości — tylko ta z góry (próg
             # `FRESH_NO_VALUE_REFRESH_S`)
             self._refresh([a for a in stale if a not in cold and a not in valueless], asked)
+            if self._hopeless(stale, asked, final=(*cold, *valueless)):
+                continue                       # bez czekania — obieg wyżej kończy wywołanie właściwym błędem
             await self._sleep(min(self.cfg.readback_poll_s, deadline - now))
 
     def _holding_range(self, addr: int, count: int, fc: int, unit: int | None) -> range:
@@ -922,6 +930,21 @@ class HaModbusTransport:
         if _word(state) in (None, _BAD) or not _fresh(state, flight.asked_utc):
             return
         self._proofs[eid] = _Proof(entity, flight.seq, flight.asked_mono, self._clock())
+
+    def _hopeless(self, addrs: Iterable[int], asked: dict[str, int], *, final: Iterable[int] = ()) -> bool:
+        """Czy któryś z adresów nie może już w tym wywołaniu dostać dowodu odczytu: nie ma naszej prośby w toku,
+        HA nie trzyma dla niego odpytania w kolejce (albo flagi kolejki nie da się odczytać — wtedy nie prosimy
+        wcale), a to wywołanie nie poprosi więcej — wyczerpało `REFRESH_TRIES` albo adres jest z `final`
+        (nieżywy, bez wartości: jedna prośba z góry). Zostaje mu tylko własne odpytywanie huba, które dowodem
+        nie jest."""
+        final = set(final)
+        for a in addrs:
+            eid = self._registers.get(a)
+            if eid is None or eid in self._flights or self._staged(self._entity(eid)) is True:
+                continue
+            if a in final or asked.get(eid, 0) >= REFRESH_TRIES or self._staged(self._entity(eid)) is None:
+                return True
+        return False
 
     def _proof(self, eid: str | None, *, since_mono: float | None = None,
                after_seq: int | None = None) -> _Proof | None:

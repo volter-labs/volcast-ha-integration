@@ -1355,9 +1355,10 @@ async def test_entity_without_the_queue_flag_is_never_fresh(inv, clock):
         _hub = object()
     inv.add_entity(inv.entities[146], entity=Unknown())
     t = _transport(inv, clock)
+    start = clock.now
     with pytest.raises(RequestTimeout):
-        await t.read_fresh(146, 1, max_age_s=10, timeout_s=5)
-    assert _updates(inv) == []
+        await t.read_fresh(146, 1, max_age_s=10, timeout_s=30)
+    assert _updates(inv) == [] and clock.now - start < 1.0       # i bez trzymania wołającego do terminu
 
 
 @pytest.mark.asyncio
@@ -1438,3 +1439,41 @@ async def test_one_read_call_asks_for_a_sensor_a_bounded_number_of_times(inv, cl
     with pytest.raises(RequestTimeout):
         await t.read_fresh(146, 1, max_age_s=0, timeout_s=30)
     assert _ours(inv, 146) == mod.REFRESH_TRIES
+
+
+# ── czujnik, który w tym wywołaniu nie może już dać świeżego słowa: koniec bez czekania do terminu ──
+
+
+@pytest.mark.asyncio
+async def test_first_value_after_unknown_ends_the_fresh_read_at_once(inv, clock):
+    """Po restarcie HA czujnik jest `unknown`; nasza prośba daje pierwszą wartość — dopiero bazę „żywości”.
+    Kolejnej prośby to wywołanie nie wyśle, więc nie czeka (z zamkami wołającego) pełnego czekania cyklu."""
+    _no_value(inv, clock, 146, "unknown")
+    t = _cold(inv, clock)                           # transport startuje, gdy czujnik nie ma jeszcze wartości
+    start = clock.now
+    with pytest.raises(RegisterNotLive):
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=30)
+    assert len(_updates(inv)) == 1 and clock.now - start < 2.0
+
+
+@pytest.mark.asyncio
+async def test_sensor_still_unavailable_after_its_request_ends_the_fresh_read_at_once(inv, clock):
+    t = _transport(inv, clock)
+    inv.dead.add(146)
+    _no_value(inv, clock, 146, "unavailable")
+    start = clock.now
+    with pytest.raises(MissingRegister) as err:
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=30)
+    assert not isinstance(err.value, RegisterNotLive)
+    assert len(_updates(inv)) == 1 and clock.now - start < 2.0 and t.stats.timeouts == 0
+
+
+@pytest.mark.asyncio
+async def test_sensor_waiting_in_the_hub_queue_still_gets_the_whole_wait(inv, clock):
+    """Czujnik jeszcze nieodczytany (prośba w kolejce) to nie to samo — dla niego czekanie zostaje."""
+    t = _transport(inv, clock)
+    inv.refresh_on_request = False
+    start = clock.now
+    with pytest.raises(RequestTimeout):
+        await t.read_fresh(146, 1, max_age_s=0, timeout_s=30)
+    assert 30.0 <= clock.now - start < 31.0
