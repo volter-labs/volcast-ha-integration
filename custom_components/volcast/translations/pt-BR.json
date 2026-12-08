@@ -595,7 +595,7 @@
     },
     "ha_modbus_read_proof": {
       "title": "O Volcast não consegue confirmar as leituras dos sensores Modbus nesta versão do Home Assistant",
-      "description": "O Volcast controla este inversor pelo seu hub Modbus do Home Assistant. Antes de gravar, ele precisa confirmar que cada sensor de registrador foi realmente lido do inversor. Esta versão do Home Assistant não permite confirmar isso, então o Volcast não altera as configurações do inversor pelo hub Modbus. Se o Volcast estava controlando o inversor, ele também não consegue devolver as suas configurações: verifique os programas horários (time-of-use) no inversor e redefina-os você mesmo. Atualize o Volcast para uma versão compatível com esta versão do Home Assistant e recarregue o Volcast."
+      "description": "O Volcast controla este inversor pelo seu hub Modbus do Home Assistant. Antes de gravar, ele precisa confirmar que cada sensor de registrador foi realmente lido do inversor. Esta versão do Home Assistant não permite confirmar isso, então o Volcast não altera as configurações do inversor pelo hub Modbus. Ele também deixa de ler o inversor pelo hub, por isso os sensores do inversor do Volcast não mostram valores até lá. Se o Volcast estava controlando o inversor, ele também não consegue devolver as suas configurações: verifique os programas horários (time-of-use) no inversor e redefina-os você mesmo. Atualize o Volcast para uma versão compatível com esta versão do Home Assistant e recarregue o Volcast."
     },
     "ha_modbus_write_entity": {
       "title": "Uma entidade Modbus grava nos registradores controlados pelo Volcast",

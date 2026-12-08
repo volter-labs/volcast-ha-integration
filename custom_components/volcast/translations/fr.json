@@ -595,7 +595,7 @@
     },
     "ha_modbus_read_proof": {
       "title": "Volcast ne peut pas confirmer les lectures des capteurs Modbus avec cette version de Home Assistant",
-      "description": "Volcast pilote cet onduleur via votre hub Modbus Home Assistant. Avant d'écrire, il doit confirmer que chaque capteur de registre a réellement été lu sur l'onduleur. Cette version de Home Assistant ne permet pas de le confirmer, donc Volcast ne modifie pas les réglages de l'onduleur via le hub Modbus. Si Volcast pilotait l'onduleur, il ne peut pas non plus rétablir vos réglages : vérifiez les programmes horaires (time-of-use) sur l'onduleur et rétablissez-les vous-même. Mettez à jour Volcast vers une version compatible avec cette version de Home Assistant, puis rechargez Volcast."
+      "description": "Volcast pilote cet onduleur via votre hub Modbus Home Assistant. Avant d'écrire, il doit confirmer que chaque capteur de registre a réellement été lu sur l'onduleur. Cette version de Home Assistant ne permet pas de le confirmer, donc Volcast ne modifie pas les réglages de l'onduleur via le hub Modbus. Il cesse aussi de lire l'onduleur via le hub : les capteurs de l'onduleur de Volcast n'affichent aucune valeur d'ici là. Si Volcast pilotait l'onduleur, il ne peut pas non plus rétablir vos réglages : vérifiez les programmes horaires (time-of-use) sur l'onduleur et rétablissez-les vous-même. Mettez à jour Volcast vers une version compatible avec cette version de Home Assistant, puis rechargez Volcast."
     },
     "ha_modbus_write_entity": {
       "title": "Une entité Modbus écrit dans les registres pilotés par Volcast",

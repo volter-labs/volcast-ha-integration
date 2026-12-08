@@ -595,7 +595,7 @@
     },
     "ha_modbus_read_proof": {
       "title": "Volcast nemôže v tejto verzii Home Assistanta potvrdiť odčítania Modbus senzorov",
-      "description": "Volcast riadi tento striedač cez váš Modbus hub v Home Assistante. Pred zápisom musí potvrdiť, že každý senzor registra bol skutočne prečítaný zo striedača. Táto verzia Home Assistanta to potvrdiť neumožňuje, preto Volcast nemení nastavenia striedača cez Modbus hub. Ak Volcast striedač riadil, nemôže ani vrátiť vaše nastavenia: skontrolujte časové programy (time-of-use) na striedači a nastavte ich sami. Aktualizujte Volcast na verziu, ktorá túto verziu Home Assistanta podporuje, a potom Volcast znovu načítajte."
+      "description": "Volcast riadi tento striedač cez váš Modbus hub v Home Assistante. Pred zápisom musí potvrdiť, že každý senzor registra bol skutočne prečítaný zo striedača. Táto verzia Home Assistanta to potvrdiť neumožňuje, preto Volcast nemení nastavenia striedača cez Modbus hub. Prestáva tiež striedač cez hub čítať, takže senzory striedača vo Volcaste dovtedy neukazujú žiadne hodnoty. Ak Volcast striedač riadil, nemôže ani vrátiť vaše nastavenia: skontrolujte časové programy (time-of-use) na striedači a nastavte ich sami. Aktualizujte Volcast na verziu, ktorá túto verziu Home Assistanta podporuje, a potom Volcast znovu načítajte."
     },
     "ha_modbus_write_entity": {
       "title": "Entita Modbus zapisuje do registrov, ktoré riadi Volcast",

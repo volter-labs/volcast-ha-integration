@@ -595,7 +595,7 @@
     },
     "ha_modbus_read_proof": {
       "title": "Volcast nemůže v této verzi Home Assistantu potvrdit odečty Modbus senzorů",
-      "description": "Volcast řídí tento střídač přes váš Modbus hub v Home Assistantu. Před zápisem musí potvrdit, že každý senzor registru byl skutečně přečten ze střídače. Tato verze Home Assistantu to potvrdit neumožňuje, proto Volcast nemění nastavení střídače přes Modbus hub. Pokud Volcast střídač řídil, nemůže ani vrátit vaše nastavení: zkontrolujte časové programy (time-of-use) na střídači a nastavte je sami. Aktualizujte Volcast na verzi, která tuto verzi Home Assistantu podporuje, a pak Volcast znovu načtěte."
+      "description": "Volcast řídí tento střídač přes váš Modbus hub v Home Assistantu. Před zápisem musí potvrdit, že každý senzor registru byl skutečně přečten ze střídače. Tato verze Home Assistantu to potvrdit neumožňuje, proto Volcast nemění nastavení střídače přes Modbus hub. Přestává také střídač přes hub číst, takže senzory střídače ve Volcastu do té doby neukazují žádné hodnoty. Pokud Volcast střídač řídil, nemůže ani vrátit vaše nastavení: zkontrolujte časové programy (time-of-use) na střídači a nastavte je sami. Aktualizujte Volcast na verzi, která tuto verzi Home Assistantu podporuje, a pak Volcast znovu načtěte."
     },
     "ha_modbus_write_entity": {
       "title": "Entita Modbus zapisuje do registrů, které řídí Volcast",

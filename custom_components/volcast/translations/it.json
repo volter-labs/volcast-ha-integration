@@ -595,7 +595,7 @@
     },
     "ha_modbus_read_proof": {
       "title": "Volcast non può confermare le letture dei sensori Modbus con questa versione di Home Assistant",
-      "description": "Volcast controlla questo inverter tramite il tuo hub Modbus di Home Assistant. Prima di scrivere deve confermare che ogni sensore di registro sia stato letto davvero dall'inverter. Questa versione di Home Assistant non permette di confermarlo, quindi Volcast non modifica le impostazioni dell'inverter tramite l'hub Modbus. Se Volcast stava controllando l'inverter, non può nemmeno ripristinare le tue impostazioni: controlla i programmi orari (time-of-use) sull'inverter e reimpostali tu. Aggiorna Volcast a una versione compatibile con questa versione di Home Assistant, poi ricarica Volcast."
+      "description": "Volcast controlla questo inverter tramite il tuo hub Modbus di Home Assistant. Prima di scrivere deve confermare che ogni sensore di registro sia stato letto davvero dall'inverter. Questa versione di Home Assistant non permette di confermarlo, quindi Volcast non modifica le impostazioni dell'inverter tramite l'hub Modbus. Smette anche di leggere l'inverter tramite l'hub, quindi i sensori dell'inverter di Volcast non mostrano valori fino ad allora. Se Volcast stava controllando l'inverter, non può nemmeno ripristinare le tue impostazioni: controlla i programmi orari (time-of-use) sull'inverter e reimpostali tu. Aggiorna Volcast a una versione compatibile con questa versione di Home Assistant, poi ricarica Volcast."
     },
     "ha_modbus_write_entity": {
       "title": "Un'entità Modbus scrive nei registri controllati da Volcast",

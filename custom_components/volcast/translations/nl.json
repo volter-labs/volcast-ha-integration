@@ -595,7 +595,7 @@
     },
     "ha_modbus_read_proof": {
       "title": "Volcast kan Modbus-sensorwaarden in deze Home Assistant-versie niet bevestigen",
-      "description": "Volcast stuurt deze omvormer aan via je Modbus-hub in Home Assistant. Voor het schrijven moet het bevestigen dat elke registersensor echt van de omvormer is uitgelezen. Deze Home Assistant-versie laat dat niet toe, dus Volcast wijzigt geen omvormerinstellingen via de Modbus-hub. Als Volcast de omvormer aanstuurde, kan het je instellingen ook niet terugzetten: controleer de tijdsprogramma's (time-of-use) op de omvormer en zet ze zelf terug. Werk Volcast bij naar een versie die deze Home Assistant-versie ondersteunt en herlaad Volcast."
+      "description": "Volcast stuurt deze omvormer aan via je Modbus-hub in Home Assistant. Voor het schrijven moet het bevestigen dat elke registersensor echt van de omvormer is uitgelezen. Deze Home Assistant-versie laat dat niet toe, dus Volcast wijzigt geen omvormerinstellingen via de Modbus-hub. Volcast leest de omvormer dan ook niet meer uit via de hub, dus de omvormersensoren van Volcast tonen tot die tijd geen waarden. Als Volcast de omvormer aanstuurde, kan het je instellingen ook niet terugzetten: controleer de tijdsprogramma's (time-of-use) op de omvormer en zet ze zelf terug. Werk Volcast bij naar een versie die deze Home Assistant-versie ondersteunt en herlaad Volcast."
     },
     "ha_modbus_write_entity": {
       "title": "Een Modbus-entiteit schrijft naar de registers die Volcast aanstuurt",
