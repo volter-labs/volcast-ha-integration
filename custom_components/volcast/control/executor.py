@@ -356,6 +356,7 @@ class VolcastExecutor:
         self._running = False
         self._rerun = False
         self._tou_refresh_failed = False               # hub: odświeżenie programów w tym przebiegu bez odczytu
+        self._restores_now = 0                         # licznik powrotów poza cyklem (`async_restore_now`)
         self._stopped = False
         self._frozen = False                          # przed przeładowaniem: bez cykli, powrót dozwolony
         self._started = False
@@ -530,6 +531,12 @@ class VolcastExecutor:
                 and not self._stopped
                 and not self._frozen and not self._disabled and not trial and not self._state.plan_only
                 and self._entry.options.get(OPT_CONTROL_MODE) == self.io.kind)
+
+    def verification_halted(self) -> bool:
+        """Czy wykonawca stoi z powodu innego niż cofnięte prawo zapisu: przeładowanie albo zatrzymanie HA
+        (`freeze`), zatrzymanie, wyłączenie, wycofanie profilu. Drabina nie zapisuje wtedy stopu po zapisie
+        kontrolnym bez wyniku."""
+        return self._writes_halted
 
     # ── drugi sterownik, tryb „tylko plan” ────────────────────────────────
     @property
@@ -1505,13 +1512,15 @@ class VolcastExecutor:
     async def async_restore_now(self) -> None:
         """Usuwanie wpisu: przywróć tryb bazowy, jeśli to my zmienialiśmy nastawy.
 
-        Na zamek wykonawcy czeka bez limitu — także na cykl albo zapis kontrolny w toku, razem z ich czekaniem
-        na hub HA (granice: komentarz przy `TOU_FRESH_CYCLE_TIMEOUT_S`). Własne odświeżenie czujników programów
-        robi z krótkimi nastawami (`TOU_REFRESH_DEFAULT`)."""
+        Na zamek wykonawcy czeka bez limitu, ale najwyżej na JEDEN przebieg cyklu (zamek jest brany na przebieg)
+        i na zapis kontrolny, jeśli czekał wcześniej — razem z ich czekaniem na hub HA (granice: komentarz przy
+        `TOU_FRESH_CYCLE_TIMEOUT_S`). Powtórka cyklu, która czekała na zamek razem z nim, już nie rusza. Własne
+        odświeżenie czujników programów robi z krótkimi nastawami (`TOU_REFRESH_DEFAULT`)."""
         if self._disabled:
             return
         try:
             async with self._lock:
+                self._restores_now += 1               # powtórka cyklu czekająca na zamek już nie ruszy
                 if self._state.owned and self._profile and self._io_ready() and self._memory:
                     await self._restore(self.io.read(self._utcnow()))
                     await self._persist_budget(force=True)
@@ -1579,10 +1588,19 @@ class VolcastExecutor:
     async def _async_tick_locked(self) -> None:
         # Blokadę może trzymać przywracanie przy usuwaniu albo poprzedni wykonawca
         # tego wpisu (zapis w toku po przeładowaniu) — czekamy, nie piszemy równolegle.
-        async with self._lock:
-            if self._stopped or self._frozen:
-                return
-            for _ in range(1 + _MAX_RERUNS):
+        #
+        # Zamek brany na KAŻDY przebieg osobno, nie na całą pętlę powtórek: jest kolejką (FIFO), więc powrót
+        # poza cyklem (`async_restore_now`), zapis kontrolny drabiny albo zatrzymanie, które czekają, wchodzą po
+        # bieżącym przebiegu, a nie po trzech. Gdy nikt nie czeka, powtórka rusza od razu, jak dotąd. Przebieg
+        # czyta wszystko od nowa (zegar, bramki, odczyt), więc niczego nie przenosi przez zwolniony zamek poza
+        # flagami powtórki — te są pod `_running`.
+        restores = self._restores_now
+        for _ in range(1 + _MAX_RERUNS):
+            async with self._lock:
+                if self._stopped or self._frozen or self._restores_now != restores:
+                    # Między przebiegami wszedł powrót poza cyklem (np. wyłączenie wpisu): powtórka tuż po nim
+                    # przejęłaby falownik z powrotem i zapisała plan, zanim wołający zatrzyma wykonawcę.
+                    return
                 self._rerun = False
                 self._tou_refresh_failed = False
                 try:
@@ -1593,11 +1611,11 @@ class VolcastExecutor:
                     await self._async_brake_after_error()
                     self._count(self.last_decision)
                 self._close_foreign_issue()
-                if not self._rerun or self._stopped or self._frozen or self._tou_refresh_failed:
-                    # Hub nie odświeżył czujników programów w tym przebiegu: powtórka od razu czekałaby znowu
-                    # (zamek wykonawcy trzymany wielokrotność czekania) i znowu bez odczytu. To, o co prosił tik
-                    # zgłoszony w trakcie (plan, zgoda, przełącznik), jest w stanie — bierze je następny cykl.
-                    break
+            if not self._rerun or self._stopped or self._frozen or self._tou_refresh_failed:
+                # Hub nie odświeżył czujników programów w tym przebiegu: powtórka od razu czekałaby znowu
+                # i znowu bez odczytu. To, o co prosił tik zgłoszony w trakcie (plan, zgoda, przełącznik), jest
+                # w stanie — bierze je następny cykl.
+                break
 
     def _read(self, now_utc) -> Reading:
         return self.io.read(now_utc)

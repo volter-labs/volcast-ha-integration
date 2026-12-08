@@ -214,6 +214,7 @@ class FakeExecutor:
         self.control_result = True
         self.control_results = []                    # kolejne wyniki zapisu kontrolnego; potem `control_result`
         self.on_control_write = None                 # zdarzenie w trakcie zapisu (np. wybór własnego sterownika)
+        self.halted = False                          # przeładowanie / zatrzymanie HA / wyłączenie / wycofanie
         self.saved = []
         self.migration_ok = False
         self.forced = []
@@ -222,7 +223,10 @@ class FakeExecutor:
         return self.migration_ok
 
     def verification_can_write(self):
-        return self.can_write
+        return self.can_write and not self.halted
+
+    def verification_halted(self):
+        return self.halted
 
     async def async_save_verification(self, record):
         self.verification_record = dict(record)
@@ -713,6 +717,49 @@ async def test_runner_consent_withdrawn_during_the_control_write_stops_as_consen
     env.ex.on_control_write = revoke
     await env.runner.async_start()
     assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == "consent_revoked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [None, WRITE_NOT_ATTEMPTED])
+async def test_runner_executor_halted_during_the_control_write_is_not_a_stop(monkeypatch, result):
+    """Przeładowanie, zatrzymanie HA, wyłączenie albo wycofanie profilu w trakcie zapisu: nikt nie cofnął zgody
+    i nic nie odczytano źle — szczebel zostaje w toku (bez stopu w rekordzie), zapis pójdzie po wznowieniu."""
+    env = tou_env(monkeypatch, [result])
+
+    def halt():
+        env.ex.halted = True
+    env.ex.on_control_write = halt
+    await env.runner.async_start()
+    assert env.state == (4, RUNNING) and env.runner.ladder.state.stop_reason is None and env.created == []
+    assert env.ex.control_writes == [1]
+
+
+@pytest.mark.asyncio
+async def test_runner_confirmed_control_write_counts_although_the_executor_halted_after_it(monkeypatch):
+    env = tou_env(monkeypatch, [True])
+
+    def halt():
+        env.ex.halted = True
+    env.ex.on_control_write = halt
+    await env.runner.async_start()
+    assert env.state == (4, VERIFIED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after", ["consent_withdrawn", "executor_halted", "nothing"])
+async def test_runner_read_back_mismatch_keeps_its_reason_whatever_happens_next(monkeypatch, after):
+    """Ramka wyszła i odczyt zwrotny był inny: to najważniejszy fakt — nie przykrywa go cofnięta w tych samych
+    sekundach zgoda ani zatrzymanie wykonawcy."""
+    env = tou_env(monkeypatch, [False])
+
+    def then():
+        if after == "consent_withdrawn":
+            env.ex.can_write = False
+        elif after == "executor_halted":
+            env.ex.halted = True
+    env.ex.on_control_write = then
+    await env.runner.async_start()
+    assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == "readback_mismatch"
 
 
 @pytest.mark.asyncio

@@ -395,11 +395,25 @@ class VerificationRunner:
             result = await self._ex.async_control_write()
             if self._parked() or self._stopped:
                 return                               # własny sterownik albo rozładunek w trakcie zapisu — bez stopu
-            # Zgoda albo przełącznik cofnięte w trakcie czekania na odczyt: wykonawca nie wysłał ramki (None),
-            # a powodem stopu jest cofnięta zgoda, nie „odczyt nieudany” (wynik poniżej trafia już w stop).
-            lad.consent(self._can_write(), now)
             self._no_repeat = result is WRITE_NOT_ATTEMPTED
-            lad.write_result(result, now, mono_s=self._monotonic())
+            # Powód stopu w rekordzie ma mówić, co się stało:
+            # * ramka wyszła i odczyt zwrotny był inny — `readback_mismatch`, cokolwiek działo się potem (to
+            #   najważniejszy fakt o urządzeniu);
+            # * wykonawca stanął w trakcie (przeładowanie, zatrzymanie HA, wyłączenie, wycofanie profilu), a zapis
+            #   nie dał wyniku — bez stopu, jak przy własnym sterowniku: nic nie odczytano źle i nikt nie cofnął
+            #   zgody, a stop w rekordzie wymagałby ręcznego ponowienia po zwykłym przeładowaniu. Szczebel zostaje
+            #   w toku; ten sam zapis (bieżąca wartość, ponownie) pójdzie po wznowieniu;
+            # * prawo zapisu cofnięte naprawdę (zgoda konta, przełącznik, inny sposób sterowania) —
+            #   `consent_revoked`, także gdy wykonawca nie wysłał przez to ramki (None);
+            # * reszta — wynik zapisu.
+            if result is False:
+                lad.write_result(False, now)
+            elif self._ex.verification_halted():
+                if result is True:
+                    lad.write_result(True, now)      # zapis potwierdzony, zanim wykonawca stanął
+            else:
+                lad.consent(self._can_write(), now)
+                lad.write_result(result, now, mono_s=self._monotonic())
         if self._stopped:
             return
         if lad.state.rung == RUNG_WINDOW and lad.state.state == WAITING and self._window_ok(rd):

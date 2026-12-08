@@ -1211,3 +1211,68 @@ async def test_inverter_already_owned_gets_no_frame_and_a_clear_issue_when_reads
         assert direct_mod.HUB_PROOF in issues.keys() and "direct_conflict" not in issues.keys()
     finally:
         await h.close()
+
+
+# ── zamek wykonawcy na przebieg: powrót poza cyklem wchodzi po bieżącym przebiegu, nie po powtórkach ──
+
+
+@pytest.mark.asyncio
+async def test_restore_requested_during_a_pass_runs_before_the_rerun_and_cancels_it(make_hass, issues):
+    """W trakcie przebiegu z zapisem planu przychodzi tik (prośba o powtórkę) i powrót poza cyklem
+    (`async_restore_now`, np. wyłączenie wpisu). Powrót wchodzi zaraz po bieżącym przebiegu, a powtórka, która
+    czekała na zamek razem z nim, już nie rusza — inaczej przejęłaby falownik z powrotem tuż po oddaniu."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        order, real_tick, real_restore = [], h.ex._tick_locked, h.ex._restore
+
+        async def tick():
+            order.append("pass")
+            await real_tick()
+
+        async def restore(rd, **kw):
+            order.append("restore")
+            await real_restore(rd, **kw)
+        h.ex._tick_locked, h.ex._restore = tick, restore
+        pending = []
+
+        def during():
+            if not pending:
+                pending.append(asyncio.ensure_future(h.ex.async_tick()))         # tik w trakcie: powtórka
+                pending.append(asyncio.ensure_future(h.ex.async_restore_now()))  # czeka na zamek
+        during_refresh(h, during)
+        await h.cycle(3700.0, scan=tele(h))
+        await asyncio.gather(*pending)
+        assert order == ["pass", "restore"]                  # powrót po pierwszym przebiegu, bez drugiego
+        assert not h.ex.owned
+        n = len(h.service_writes())
+        await h.cycle(61.0, scan=tele(h))                    # następny cykl decyduje od nowa, jak zwykle
+        assert order[2:] == ["pass"] and len(h.service_writes()) >= n
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_rerun_follows_at_once_when_nobody_waits_for_the_lock(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        passes, real_tick = [], h.ex._tick_locked
+
+        async def tick():
+            passes.append(h.ex._lock.locked())
+            await real_tick()
+        h.ex._tick_locked = tick
+        fired = []
+
+        def during():
+            if not fired:
+                fired.append(asyncio.ensure_future(h.ex.async_tick()))
+        during_refresh(h, during)
+        await h.cycle(3700.0, scan=tele(h))
+        await asyncio.gather(*fired)
+        assert passes == [True, True]                        # dwa przebiegi, każdy pod zamkiem
+    finally:
+        await h.close()

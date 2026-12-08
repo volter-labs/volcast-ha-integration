@@ -111,14 +111,14 @@ TOU_FRESH_TIMEOUT_S = 10.0
 # Czekanie 30 s NIE oznacza 30 s na odświeżenie: od odczytu pierwszego czujnika do decyzji jest najwyżej
 # `TOU_DECISION_MAX_AGE_S`; reszta czekania pokrywa tylko kolejkę huba PRZED pierwszym odczytem.
 # Zamki: z czekaniem na odpytywanie w toku (`fresh_wait_s`) JEDNO odświeżenie trzyma zamek wykonawcy i
-# `_poll_lock` najwyżej ok. 40 s (wersja z jednym limitem 10 s: ok. 20 s). To nie jest limit całego przebiegu
-# pod zamkiem: przebieg cyklu może odświeżać dwa razy (zapis planu, a po przerwanej sekwencji zapisów powrót),
-# a tik zgłoszony w trakcie powtarza przebieg — do 3 przebiegów pod jednym zamkiem. Przebieg, którego
-# odświeżenie się NIE udało, już się nie powtarza (wykonawca, `_tou_refresh_failed`), więc hub, który nie
-# odpowiada, trzyma zamek najwyżej ok. 40 s na cykl; gdy odświeżenia się udają, górną granicą są 3 przebiegi po
-# dwa odświeżenia (ok. 240 s, dawniej ok. 120 s) plus czas samych zapisów, który i tak dominuje. Na ten zamek
-# czeka bez limitu powrót poza cyklem (`async_restore_now`); zatrzymanie i rozładunek czekają najwyżej
-# `STOP_WRITE_TIMEOUT_S` — tak jak dotąd.
+# `_poll_lock` najwyżej ok. 40 s (wersja z jednym limitem 10 s: ok. 20 s). Przebieg cyklu może odświeżać dwa
+# razy (zapis planu, a po przerwanej sekwencji zapisów powrót): najwyżej ok. 80 s czekania na hub plus czas
+# samych zapisów. Zamek wykonawcy jest brany na przebieg, nie na całą pętlę powtórek, więc tyle czeka najwyżej
+# kolejny w kolejce — powrót poza cyklem (`async_restore_now`, bez limitu czekania) — plus ok. 40 s, gdy przed
+# nim czekał zapis kontrolny drabiny. Dawniej pętla trzymała zamek przez do 3 przebiegów po dwa odświeżenia
+# (ok. 120 s plus zapisy trzech przebiegów). Przebieg, którego odświeżenie się nie udało, nie powtarza się
+# od razu (`_tou_refresh_failed`). Zatrzymanie i rozładunek czekają najwyżej `STOP_WRITE_TIMEOUT_S` — tak jak
+# dotąd.
 TOU_FRESH_CYCLE_MAX_AGE_S = 0.0
 TOU_FRESH_CYCLE_TIMEOUT_S = 30.0
 # hub: najstarszy potwierdzony odczyt słów programów w chwili zwrotu `async_read_tou_fresh` (czyli decyzji
