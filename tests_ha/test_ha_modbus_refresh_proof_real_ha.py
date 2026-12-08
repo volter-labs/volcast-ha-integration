@@ -131,3 +131,14 @@ async def test_read_back_with_a_concurrent_read_of_the_same_sensor(hass: HomeAss
     if poll is not None:
         assert await poll == [55]
     await hass.async_block_till_done()
+
+
+async def test_real_sensors_carry_the_queue_flag_the_proof_needs(hass: HomeAssistant, real_sensors):
+    """Start sterowania przez hub wymaga czytelnej flagi kolejki odpytań na każdej encji mapy."""
+    from custom_components.volcast.core.transports.ha_modbus import read_proof_unavailable, update_queue_flag
+
+    bus = _Bus({172: 0, 173: 0})
+    ids, _t = await real_sensors(bus, [172, 173])
+    assert not read_proof_unavailable(hass, ids.values())
+    assert all(update_queue_flag(hass.data["sensor"].get_entity(eid)) is False for eid in ids.values())
+    await hass.async_block_till_done()

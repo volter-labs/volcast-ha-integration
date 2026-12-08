@@ -63,7 +63,7 @@ from ..core.transports.base import (
     ModbusException, RequestTimeout, TransportConfig, TransportError, TransportStats, check_target, validate_config)
 from ..core.transports.factory import make_transport
 from ..core.transports.ha_modbus import (HA_MODBUS_KIND, HaModbusConfig, HaModbusTransport, modbus_entity_device,
-                                         modbus_writer_registers)
+                                         modbus_writer_registers, read_proof_unavailable)
 from ..core.transports.ha_modbus_map import MapReport, build_register_map
 from .work_mode import WorkModeTracker, classify_direct
 
@@ -140,6 +140,11 @@ class TouRefresh(NamedTuple):
 TOU_REFRESH_DEFAULT = TouRefresh(TOU_FRESH_MAX_AGE_S, TOU_FRESH_TIMEOUT_S)
 TOU_REFRESH_CYCLE = TouRefresh(TOU_FRESH_CYCLE_MAX_AGE_S, TOU_FRESH_CYCLE_TIMEOUT_S)
 HUB_MAP = "ha_modbus_map"           # odmowa: mapa czujników huba nie pokrywa bloków odczytu profilu
+# Odmowa: w tej wersji HA nie da się dowieść odczytu magistrali czujników huba (brak flagi kolejki odpytań encji —
+# transport `ha_modbus`, „Dowód odczytu”). Bez dowodu żaden zapis ani powrót nie przeszedłby odczytu przed
+# zapisem, więc nie zaczynamy sterowania (i nie przejmujemy falownika) wcale; zgłoszenie w Naprawach mówi też
+# właścicielowi falownika, którym już sterowaliśmy, żeby swoje nastawy przywrócił sam.
+HUB_PROOF = "ha_modbus_read_proof"
 HUB_WRITER_ISSUE = "ha_modbus_write_entity"  # zgłoszenie: encje zapisu `modbus` na naszych rejestrach
 HUB_SERVICE_WRITE = "modbus_service_write"   # przyczyna kolizji: obce wywołanie usługi zapisu na naszym hubie
 HUB_DEFAULT_SCAN_S = 60.0           # odpytywanie czujników huba, gdy nie da się go ustalić
@@ -364,6 +369,8 @@ class DirectConnection:
         self._map_issue = f"ha_modbus_map_{getattr(entry, 'entry_id', '')}"
         self._writer_issue = f"ha_modbus_write_entity_{getattr(entry, 'entry_id', '')}"
         self._map_issue_open = False
+        self._proof_issue = f"{HUB_PROOF}_{getattr(entry, 'entry_id', '')}"
+        self._proof_issue_open = False
         self._writer_issue_open = False
         self._clock = clock
         self._utcnow = utcnow
@@ -638,6 +645,13 @@ class DirectConnection:
             self._refuse(HUB_MAP, "the modbus hub sensors do not cover the inverter profile registers")
             return
         self._sync_map_issue(report)
+        unprovable = read_proof_unavailable(self._hass, report.registers.values())
+        self._sync_proof_issue(unprovable)
+        if unprovable:
+            await self._release()
+            self._refuse(HUB_PROOF, "this Home Assistant version does not let Volcast confirm that the modbus hub "
+                                    "sensors were read from the inverter (entity update queue flag missing)")
+            return
         self._optional_off = frozenset(report.optional_missing)
         try:
             cfg = HaModbusConfig(hub=str(self.target.get("hub")), device_address=int(self.target.get("unit_id")),
@@ -700,6 +714,18 @@ class DirectConnection:
         except Exception as err:  # noqa: BLE001 — zgłoszenie nie psuje połączenia
             _LOGGER.debug("Volcast modbus hub issue update failed: %s", type(err).__name__)
 
+    def _sync_proof_issue(self, unprovable: bool) -> None:
+        """Zgłoszenie w Naprawach: odczytu czujników huba nie da się dowieść w tej wersji HA (bez powtórzeń)."""
+        try:
+            if unprovable and not self._proof_issue_open:
+                ir.async_create_issue(self._hass, DOMAIN, self._proof_issue, is_fixable=False, severity=_WARNING,
+                                      translation_key=HUB_PROOF)
+            elif not unprovable and self._proof_issue_open:
+                ir.async_delete_issue(self._hass, DOMAIN, self._proof_issue)
+            self._proof_issue_open = unprovable
+        except Exception as err:  # noqa: BLE001 — zgłoszenie nie psuje połączenia
+            _LOGGER.debug("Volcast modbus hub issue update failed: %s", type(err).__name__)
+
     def _sync_map_issue(self, report: MapReport | None) -> None:
         """Adresy i przyczyny (bez entity_id) — co poprawić w czujnikach."""
         if report is None or report.ok:
@@ -759,6 +785,7 @@ class DirectConnection:
             except Exception:  # noqa: BLE001
                 pass
         self._sync_issue(self._map_issue, "_map_issue_open", HUB_MAP, None)
+        self._sync_proof_issue(False)
         self._sync_issue(self._writer_issue, "_writer_issue_open", HUB_WRITER_ISSUE, None)
         if self._unsub_timer is not None:
             try:

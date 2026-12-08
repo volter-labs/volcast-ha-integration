@@ -1158,3 +1158,56 @@ async def test_write_decision_is_recomputed_on_the_fresh_block(make_hass, issues
         assert h.hub.bank[START2] == target
     finally:
         await h.close()
+
+
+# ── HA bez czytelnej flagi kolejki odpytań: sterowania przez hub nie zaczynamy wcale ──
+
+
+def drop_queue_flag(h) -> None:
+    """Inna wersja HA: encje nie mają już `_update_staged` (atrybut prywatny rdzenia)."""
+    for a in h.hub.entities:
+        del h.hub.sensor(a)._update_staged
+
+
+@pytest.mark.asyncio
+async def test_hub_control_is_refused_up_front_when_reads_cannot_be_proven(make_hass, issues, caplog):
+    h = HubHarness(make_hass, words=minimal_words())
+    drop_queue_flag(h)
+    try:
+        with caplog.at_level("WARNING"):
+            await h.start(raw=TOU_RAW)
+            await h.cycle(61.0)
+            await h.cycle(61.0)
+        assert h.conn.refused() == direct_mod.HUB_PROOF and h.conn.client is None
+        assert (f"{direct_mod.HUB_PROOF}_{h.entry.entry_id}", direct_mod.HUB_PROOF, None) in issues.created
+        assert issues.keys().count(direct_mod.HUB_PROOF) == 1
+        assert sum("entity update queue flag missing" in r.getMessage() for r in caplog.records) == 1
+        # żadnego przejęcia, żadnej ramki i żadnej prośby do huba
+        assert not h.ex.owned and h.service_writes() == [] and refreshes(h) == []
+        assert h.ex.last_decision.status != "write"
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_inverter_already_owned_gets_no_frame_and_a_clear_issue_when_reads_cannot_be_proven(make_hass, issues):
+    """Po aktualizacji HA flagi już nie ma, a falownik ma NASZE programy. Najbezpieczniejsze, co da się zrobić:
+    żadnej ramki (zapis planu i powrót wymagają dowodzonego odczytu przed zapisem), własność zostaje w rekordzie,
+    a zgłoszenie w Naprawach mówi właścicielowi, żeby swoje programy przywrócił sam."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        drop_queue_flag(h)
+        await h.restart()
+        assert h.conn.refused() == direct_mod.HUB_PROOF and h.ex.owned
+        n = len(h.service_writes())
+        await _new_plan(h)
+        await h.cycle(3700.0, scan=tele(h))
+        assert len(h.service_writes()) == n and h.ex.last_decision.status != "write"
+        await h.ex.async_set_consent(False)                 # utrata prawa: powrót nie ma jak ruszyć
+        await h.cycle(61.0, scan=tele(h))
+        assert len(h.service_writes()) == n and h.ex.owned
+        assert h.ex.last_decision.reason == "direct_refused"
+        assert direct_mod.HUB_PROOF in issues.keys() and "direct_conflict" not in issues.keys()
+    finally:
+        await h.close()

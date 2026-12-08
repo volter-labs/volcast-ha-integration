@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import voluptuous as vol
 
-from custom_components.volcast.core.transports.base import LinkDown, RegisterTransport, RequestTimeout
+from custom_components.volcast.core.transports.base import LinkDown, RegisterTransport, RequestTimeout, TransportError
 from custom_components.volcast.core.transports.ha_modbus import (
     BACKGROUND_TASK_NAME, CHECK_FAILED, HA_MODBUS_KIND, NOT_LOADED, NOT_MODBUS_PLATFORM, NOT_REGISTERED,
     NOT_SENSOR_DOMAIN, REGISTRY_UNAVAILABLE, SLAVE_SENSOR, HaModbusConfig, HaModbusTransport, MissingRegister,
@@ -1349,16 +1349,23 @@ async def test_sensor_queued_by_someone_else_is_not_asked(inv, clock):
 
 
 @pytest.mark.asyncio
-async def test_entity_without_the_queue_flag_is_never_fresh(inv, clock):
+async def test_entity_without_the_queue_flag_is_never_fresh(inv, clock, caplog):
     """Brak flagi kolejki (inna wersja HA): nie da się odróżnić odczytu od przepisania stanu — fail-closed."""
+    from custom_components.volcast.core.transports.ha_modbus import read_proof_unavailable
+
     class Unknown:
         _hub = object()
+    assert not read_proof_unavailable(inv.hass, inv.entities.values())
     inv.add_entity(inv.entities[146], entity=Unknown())
+    assert read_proof_unavailable(inv.hass, inv.entities.values())     # warstwa HA odmawia startu z góry
     t = _transport(inv, clock)
     start = clock.now
-    with pytest.raises(RequestTimeout):
-        await t.read_fresh(146, 1, max_age_s=10, timeout_s=30)
+    with caplog.at_level("WARNING"):
+        for _ in range(3):
+            with pytest.raises(TransportError):
+                await t.read_fresh(146, 1, max_age_s=10, timeout_s=30)
     assert _updates(inv) == [] and clock.now - start < 1.0       # i bez trzymania wołającego do terminu
+    assert sum("queue flag missing" in r.getMessage() for r in caplog.records) == 1     # raz, nie co odczyt
 
 
 @pytest.mark.asyncio

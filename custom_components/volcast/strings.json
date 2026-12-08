@@ -609,6 +609,10 @@
       "title": "Volcast cannot control the inverter through the Modbus hub sensors",
       "description": "Volcast controls this inverter through your Home Assistant Modbus hub and reads it from raw register sensors. Some registers it needs are missing, or their sensors do not read from the inverter it writes to (the same hub and device address, one holding register per sensor): {registers}. Volcast does not change inverter settings until this is fixed. Add or correct the sensors from the Volcast YAML snippet, then reload Volcast."
     },
+    "ha_modbus_read_proof": {
+      "title": "Volcast cannot confirm Modbus sensor readings on this Home Assistant version",
+      "description": "Volcast controls this inverter through your Home Assistant Modbus hub. Before it writes, it has to confirm that each register sensor was really read from the inverter. This Home Assistant version does not let Volcast confirm that, so Volcast does not change inverter settings through the Modbus hub. If Volcast was controlling the inverter, it also cannot return your settings: check the time-of-use programs on the inverter and set them back yourself. Update Volcast to a version that supports this Home Assistant version, then reload Volcast."
+    },
     "ha_modbus_write_entity": {
       "title": "A Modbus entity writes to the registers Volcast controls",
       "description": "These Modbus entities on the same hub and device can write to the inverter registers Volcast controls (register numbers, ? = unknown register): {entities}. Volcast does not change inverter settings while they are active, so two programs do not overwrite each other. Disable them in Settings → Entities or remove them from your Modbus YAML."

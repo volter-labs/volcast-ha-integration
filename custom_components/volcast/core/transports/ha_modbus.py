@@ -373,6 +373,32 @@ def bus_sensor_problem(hass, entity_id: str) -> str | None:
     return None
 
 
+def update_queue_flag(entity) -> bool | None:
+    """Flaga HA „wymuszone odpytanie encji w kolejce albo w toku” (`Entity._update_staged`, atrybut PRYWATNY).
+    None = nie do odczytania (brak encji albo flagi — np. inna wersja HA)."""
+    staged = getattr(entity, "_update_staged", None) if entity is not None else None
+    return staged if isinstance(staged, bool) else None
+
+
+def read_proof_unavailable(hass, entity_ids: Iterable[str]) -> bool:
+    """Czy w tym HA NIE da się dowieść odczytu magistrali czujników mapy: któraś encja istnieje, ale nie ma
+    czytelnej flagi kolejki odpytań. Bez flagi transport nie odróżni odczytu od przepisania starego stanu z nowym
+    stemplem, więc każdy świeży odczyt (tożsamość, blok programów, odczyt przed zapisem i zwrotny — także powrót
+    do nastaw właściciela) kończyłby się odmową. Warstwa HA sprawdza to PRZED startem sterowania przez hub."""
+    try:
+        data = getattr(hass, "data", None)
+        component = data.get("sensor") if isinstance(data, Mapping) else None
+        if component is None:
+            return False                       # brak encji rozstrzyga warunek mapy (`bus_sensor_problem`)
+        for eid in dict.fromkeys(entity_ids):
+            entity = component.get_entity(eid)
+            if entity is not None and update_queue_flag(entity) is None:
+                return True
+    except Exception:  # noqa: BLE001 — „nie wiemy” = nie da się dowieść
+        return True
+    return False
+
+
 # ── encje integracji `modbus` (atrybuty PRYWATNE — wyłącznie tutaj) ───────
 # Hub (`_hub.name`), adres urządzenia (`_device_address`, starsze HA `_slave`), rejestr (`_address`), typ wejścia
 # (`_input_type`), liczba słów (`_count`), surowa wartość (`_data_type`, `_scale`, `_offset`, `_swap`, `_precision`,
@@ -575,6 +601,7 @@ class HaModbusTransport:
         # dowody odczytu magistrali (patrz „Dowód odczytu” w opisie modułu): własne prośby w toku i zakończone
         self._seq = 0
         self._flights: dict[str, _Flight] = {}
+        self._flag_warned = False               # ostrzeżenie o nieczytelnej fladze kolejki HA — raz
         self._proofs: dict[str, _Proof] = {}
         # encja → chwila ostatniej prośby o odpytanie (zegar monotoniczny, UTC) — próg `FRESH_NO_VALUE_REFRESH_S`
         # wspólny dla zwykłego i świeżego odczytu
@@ -875,8 +902,7 @@ class HaModbusTransport:
         """Czy HA trzyma dla encji wymuszone odpytanie w kolejce albo w toku (`Entity._update_staged`). Kolejne
         `update_entity` w tym czasie NIE czyta magistrali — zapisuje stary stan z nowym stemplem. None =
         nie do ustalenia (brak encji albo flagi): nie prosimy i niczego nie uznajemy za dowód."""
-        staged = getattr(entity, "_update_staged", None) if entity is not None else None
-        return staged if isinstance(staged, bool) else None
+        return update_queue_flag(entity)
 
     def _refresh(self, addrs: Iterable[int], asked: dict[str, int]) -> bool:
         """Prośba o odpytanie (`homeassistant.update_entity`, osobne wywołanie na czujnik, śledzone do końca)
@@ -896,7 +922,15 @@ class HaModbusTransport:
                 if flight.entity is entity and 0.0 <= now - flight.asked_mono < REFRESH_FLIGHT_MAX_S:
                     continue                   # nasza prośba trwa — druga przepisałaby tylko stary stan
                 del self._flights[eid]         # inna encja (przeładowanie) albo prośba bez końca: już nie dowód
-            if self._staged(entity) is not False:
+            staged = self._staged(entity)
+            if staged is None and entity is not None and not self._flag_warned:
+                # Start przez hub sprawdza to z góry (`read_proof_unavailable`) — tu tylko, gdyby flaga znikła
+                # pod działającym transportem. Raz na transport, nie co cykl.
+                self._flag_warned = True
+                _LOGGER.warning("modbus hub sensors cannot be confirmed as read from the inverter on this Home "
+                                "Assistant version (entity update queue flag missing) — no fresh register reads, "
+                                "so no writes")
+            if staged is not False:
                 continue                       # cudza prośba w kolejce HA albo stan nieznany — czekamy
             flight = _Flight(entity, {"entity_id": [eid]}, self._tick(), now, self._utcnow())
             self._flights[eid] = flight
