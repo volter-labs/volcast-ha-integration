@@ -111,15 +111,15 @@ const I18N = {
     no_plan: 'Kein Plan aus der Cloud',
     control_on: 'Steuerung aktiv',
     control_off: 'Steuerung ausgeschaltet',
-    control_paused_account: 'Steuerung vom Konto pausiert',
+    control_paused_account: 'Steuerung durch das Konto pausiert',
     control_no_cloud: 'Steuerung pausiert — keine Verbindung zur Cloud',
-    control_paused_foreign: 'Pausiert — Wechselrichter-Einstellungen wurden von anderer Stelle geändert',
+    control_paused_foreign: 'Pausiert — Wechselrichter extern geändert',
     control_trial: 'Testmodus (ohne Schreibzugriff)',
     soc: 'SoC', pv: 'PV', home: 'Haus', battery: 'Batterie', grid: 'Netz',
     import: 'Bezug', export: 'Einspeisung',
     soc_forecast: 'SoC-Prognose',
     soc_forecast_hint: 'Prognose (davor: vergangene Stunden)',
-    price_this_hour: 'Preis dieser Stunde',
+    price_this_hour: 'Preis in dieser Stunde',
     price_buy: 'Kaufpreis',
     price_sell: 'Verkaufspreis',
     plan_until: 'Plan bis',
@@ -141,12 +141,12 @@ const I18N = {
   },
 };
 
-/** Język karty z `hass.language` (prefiks: `pl*`, `de*`; reszta — angielski).
+/** Język karty z `hass.language` (dokładnie kod albo kod z regionem: `pl`, `pl-PL`, `de`, `de-AT`; reszta — angielski).
  *  Kolejny język = jeden słownik w `I18N` + jeden wpis w `LOKALE`. */
 const LOKALE = { pl: 'pl-PL', de: 'de-DE', en: 'en-GB' };
 const jezyk = (hass) => {
   const kod = (hass && hass.language || '').toLowerCase();
-  return Object.keys(I18N).find((j) => j !== 'en' && kod.startsWith(j)) || 'en';
+  return Object.keys(I18N).find((j) => j !== 'en' && (kod === j || kod.startsWith(j + '-'))) || 'en';
 };
 
 const tlumacz = (hass, klucz) => (I18N[jezyk(hass)] || I18N.en)[klucz] || klucz;

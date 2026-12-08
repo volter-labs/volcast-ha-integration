@@ -176,6 +176,10 @@ def test_card_currency_with_markup_never_reaches_html():
     slots = json.dumps([{"now": True, "buy_price": 0.3, "display_kind": "SELF_CONSUME"}])
     stopka = _card_js(f"VolcastPlanCard.prototype._stopka.call({{_hass:{{language:'en'}},_t:VolcastPlanCard.prototype._t,_cena:VolcastPlanCard.prototype._cena,_etykietaCeny:VolcastPlanCard.prototype._etykietaCeny}},{attrs},{slots})")
     assert "<b>x" not in stopka and "PLN/kWh" in stopka
+    # etykieta ze słownika i czas z atrybutu też przechodzą przez `esc()` — znaczniki nigdy nie trafiają do stopki
+    attrs = json.dumps({"currency": "EUR", "valid_until": "<i>t</i>"})
+    stopka = _card_js(f"VolcastPlanCard.prototype._stopka.call({{_hass:{{language:'en'}},_t:()=>'<u>l</u>',_cena:VolcastPlanCard.prototype._cena,_etykietaCeny:()=>'<u>l</u>'}},{attrs},{slots})")
+    assert "<u>l" not in stopka and "<i>t" not in stopka
 
 
 # Klucze, których wartość w `de` może legalnie równać się angielskiej (skrót, nazwa własna, termin techniczny).
@@ -192,12 +196,16 @@ def test_card_language_dictionaries_are_complete():
     for key, value in i18n["de"].items():
         if key not in _DE_SAME_AS_EN:
             assert value != en[key], key
-            assert value != i18n["pl"][key] or key in _DE_SAME_AS_EN, key
+            assert value != i18n["pl"][key], key
 
 
 def test_card_language_selection_and_locale():
     assert _card_js("jezyk({language:'de-AT'})") == "de"
     assert _card_js("jezyk({language:'DE'})") == "de"
+    assert _card_js("jezyk({language:'dewey'})") == "en"      # sam prefiks to za mało — kod albo kod z regionem
+    assert _card_js("jezyk({})") == "en"
+    assert _card_js("jezyk(undefined)") == "en"
+    assert _card_js("jezyk({language:'constructor'})") == "en"
     assert _card_js("jezyk({language:'pl'})") == "pl"
     assert _card_js("jezyk({language:'fr'})") == "en"
     assert _card_js("jezyk(null)") == "en"
