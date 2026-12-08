@@ -722,8 +722,8 @@ async def test_runner_consent_withdrawn_during_the_control_write_stops_as_consen
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", [None, WRITE_NOT_ATTEMPTED])
 async def test_runner_executor_halted_during_the_control_write_is_not_a_stop(monkeypatch, result):
-    """Przeładowanie, zatrzymanie HA, wyłączenie albo wycofanie profilu w trakcie zapisu: nikt nie cofnął zgody
-    i nic nie odczytano źle — szczebel zostaje w toku (bez stopu w rekordzie), zapis pójdzie po wznowieniu."""
+    """Przeładowanie, zatrzymanie HA albo rozładunek w trakcie zapisu: nikt nie cofnął zgody i nic nie
+    odczytano źle — szczebel zostaje w toku (bez stopu w rekordzie), zapis pójdzie po wznowieniu."""
     env = tou_env(monkeypatch, [result])
 
     def halt():
@@ -732,6 +732,53 @@ async def test_runner_executor_halted_during_the_control_write_is_not_a_stop(mon
     await env.runner.async_start()
     assert env.state == (4, RUNNING) and env.runner.ladder.state.stop_reason is None and env.created == []
     assert env.ex.control_writes == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal_during_write", [False, True])
+async def test_runner_stays_put_for_as_long_as_the_executor_is_halted(monkeypatch, signal_during_write):
+    """Reguła „zatrzymany wykonawca to nie stop” trwa, dopóki trwa zatrzymanie — także w następnym kroku
+    i w powtórce kroku po sygnale cyklu z czasu zapisu: `_can_write()` jest wtedy fałszywe, ale zgody nikt nie
+    cofnął. Bez stopu, bez zgłoszenia, bez pilnego raportu i bez kolejnego zapisu; po wznowieniu zapis idzie."""
+    env = tou_env(monkeypatch, [None])
+    urgent = []
+
+    async def on_urgent():
+        urgent.append(1)
+    env.runner._on_urgent = on_urgent
+
+    def halt():
+        env.ex.halted = True
+        if signal_during_write:
+            env.runner._again = True                 # sygnał cyklu w trakcie zapisu: powtórka kroku od razu
+    env.ex.on_control_write = halt
+    await env.runner.async_start()
+    saved = len(env.ex.saved)
+    for _ in range(3):
+        await env.step(seconds=60)                   # kolejne sygnały, wykonawca nadal zatrzymany
+    assert env.state == (4, RUNNING) and env.runner.ladder.state.stop_reason is None
+    assert env.created == [] and urgent == [] and len(env.ex.saved) == saved
+    assert env.ex.control_writes == [1]              # zatrzymanie, które nie mija, niczego nie wysyła
+    env.ex.halted, env.ex.on_control_write = False, None
+    await env.step(seconds=60)                       # wznowienie (w praktyce: nowy wykonawca po przeładowaniu)
+    assert env.state == (4, VERIFIED) and env.ex.control_writes == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_executor_halt_is_temporary_only_for_freeze_and_stop(make_hass, rtu_tcp_sim, deye_bank, issues):
+    """Wycofany profil i wykonawca wyłączony przy starcie nie mijają same i prawa zapisu naprawdę nie ma —
+    drabina kończy wtedy `consent_revoked` (jak dotąd), a nie czeka."""
+    h = await _deye(make_hass, rtu_tcp_sim).start(raw=TOU_RAW)
+    try:
+        assert h.ex.verification_can_write() and not h.ex.verification_halted()
+        for flag, halted in (("_frozen", True), ("_stopped", True), ("_withdrawn", False), ("_disabled", False)):
+            setattr(h.ex, flag, True)
+            assert h.ex.verification_halted() is halted and not h.ex.verification_can_write(), flag
+            n = len(deye_bank.writes)
+            assert await h.ex.async_control_write() is None and len(deye_bank.writes) == n, flag
+            setattr(h.ex, flag, False)
+    finally:
+        await h.close()
 
 
 @pytest.mark.asyncio

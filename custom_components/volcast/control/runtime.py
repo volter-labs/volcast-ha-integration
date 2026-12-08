@@ -1725,6 +1725,12 @@ async def async_unload_control(hass, rt: ControlRuntime, *, restore: bool = Fals
         if entry is not None:
             _cancel_onboarding(hass, entry.entry_id)
             clear_link_issues(hass, entry.entry_id)
+        # Najpierw zamrożenie: licznik cyklu, który wystrzeli w trakcie powrotu, czekałby na zamek i ruszył
+        # zaraz po nim, przed zatrzymaniem wykonawcy — po powrocie bez ramki albo nieudanym przejąłby falownik
+        # i zapisał plan tuż przed końcem. Sam powrót działa także po zamrożeniu (`VolcastExecutor.freeze`).
+        freeze = getattr(rt.executor, "freeze", None)
+        if freeze is not None:
+            freeze()
         try:
             await rt.executor.async_restore_now()
         except Exception as err:  # noqa: BLE001 — rozładunek wpisu nie może się przez to wywrócić
@@ -1781,6 +1787,9 @@ async def async_remove_control(hass, entry) -> None:
                 await conn.async_start()
             except Exception as err:  # noqa: BLE001 — usunięcie wpisu nie może się wywrócić
                 _LOGGER.warning("Volcast direct connection failed on removal (%s)", type(err).__name__)
+        freeze = getattr(executor, "freeze", None)       # tylko powrót: żaden cykl tego wykonawcy nie zapisze planu
+        if freeze is not None:
+            freeze()
         await executor.async_restore_now()
         if executor.owned:
             # Still owned after the attempt: no profile/integration, a read-only profile,

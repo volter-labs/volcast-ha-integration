@@ -1358,6 +1358,9 @@ async def test_entity_without_the_queue_flag_is_never_fresh(inv, clock, caplog):
     assert not read_proof_unavailable(inv.hass, inv.entities.values())
     inv.add_entity(inv.entities[146], entity=Unknown())
     assert read_proof_unavailable(inv.hass, inv.entities.values())     # warstwa HA odmawia startu z góry
+    assert not read_proof_unavailable(inv.hass, [inv.entities[148]])   # tylko encje mapy
+    broken = SimpleNamespace(data={"sensor": SimpleNamespace(get_entity=lambda _eid: 1 / 0)})
+    assert read_proof_unavailable(broken, ["sensor.x"])                # sprawdzenie się wywraca = nie da się dowieść
     t = _transport(inv, clock)
     start = clock.now
     with caplog.at_level("WARNING"):

@@ -1007,3 +1007,59 @@ async def test_first_tick_without_a_fetch_task_runs_at_once():
     ex = _TickCounter()
     await rt_mod.first_tick_after_fetch(None, ex)
     assert ex.ticks == 1
+
+
+def test_removal_freezes_the_executor_before_the_restore(monkeypatch):
+    """Usunięcie wpisu przy własności: wykonawca złożony tylko do powrotu ma uzbrojony licznik cyklu — zamrożenie
+    PRZED powrotem, żeby żaden cykl nie zapisał planu po powrocie (albo zamiast niego), zanim wykonawca stanie."""
+    calls = []
+
+    class Store:
+        def __init__(self, *_a):
+            pass
+
+        async def async_load(self):
+            return SimpleNamespace(owned=True)
+
+        async def async_remove(self):
+            calls.append("store.remove")
+
+    class Executor:
+        owned = False
+
+        def __init__(self, *_a, **_kw):
+            pass
+
+        async def async_start(self):
+            calls.append("start")
+
+        def freeze(self):
+            calls.append("freeze")
+
+        async def async_restore_now(self):
+            calls.append("restore")
+
+        async def async_stop(self):
+            calls.append("stop")
+
+    async def compose(*_a):
+        return SimpleNamespace(choice=None, mapped={}, io=None, conn=None, withdrawn=False)
+
+    async def job(fn, *a):
+        return fn(*a)
+    monkeypatch.setattr(rt_mod, "Backend", SimpleNamespace(from_dict=lambda _d: object()))
+    monkeypatch.setattr(rt_mod, "ControlStore", Store)
+    monkeypatch.setattr(rt_mod, "LoadsStore", Store)
+    monkeypatch.setattr(rt_mod, "VolcastExecutor", Executor)
+    monkeypatch.setattr(rt_mod, "_async_compose", compose)
+    monkeypatch.setattr(rt_mod, "EntityServiceWriter", lambda _hass: None)
+    monkeypatch.setattr(rt_mod, "mode_unique_id", lambda *_a: None)
+    monkeypatch.setattr(rt_mod, "_cancel_onboarding", lambda *_a: None)
+    monkeypatch.setattr(rt_mod.ds, "load_profiles", lambda: {})
+    monkeypatch.setattr(rt_mod, "forget_relocation", lambda *_a: None)
+    monkeypatch.setattr(rt_mod, "clear_link_issues", lambda *_a: None)
+    monkeypatch.setattr(rt_mod.ir, "async_delete_issue", lambda *_a: None)
+    hass = SimpleNamespace(data={}, async_add_executor_job=job)
+    entry = SimpleNamespace(entry_id="e1", data={}, options={})
+    asyncio.run(rt_mod.async_remove_control(hass, entry))
+    assert calls[:4] == ["start", "freeze", "restore", "stop"]

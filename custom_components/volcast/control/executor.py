@@ -533,10 +533,12 @@ class VolcastExecutor:
                 and self._entry.options.get(OPT_CONTROL_MODE) == self.io.kind)
 
     def verification_halted(self) -> bool:
-        """Czy wykonawca stoi z powodu innego niż cofnięte prawo zapisu: przeładowanie albo zatrzymanie HA
-        (`freeze`), zatrzymanie, wyłączenie, wycofanie profilu. Drabina nie zapisuje wtedy stopu po zapisie
-        kontrolnym bez wyniku."""
-        return self._writes_halted
+        """Czy wykonawca jest CHWILOWO zatrzymany: `freeze` (przeładowanie po zmianie mapowania, zatrzymanie HA,
+        powrót przed wyłączeniem albo usunięciem wpisu) albo zatrzymanie przy rozładunku. To nie cofnięte prawo
+        zapisu — drabina wtedy stoi w miejscu: bez stopu i bez zapisu, wznawia ją następny wykonawca.
+        Wycofany profil i wykonawca wyłączony przy starcie (nieczytelny magazyn) tu NIE wchodzą: nie mijają
+        same, a prawa zapisu naprawdę nie ma (`verification_can_write`) — drabina kończy `consent_revoked`."""
+        return self._frozen or self._stopped
 
     # ── drugi sterownik, tryb „tylko plan” ────────────────────────────────
     @property

@@ -363,6 +363,12 @@ class VerificationRunner:
         key = self._key()
         if key is None:
             return                                   # bez identyfikacji urządzenia drabina stoi
+        if self._ex.verification_halted():
+            # Wykonawca chwilowo zatrzymany (przeładowanie, zatrzymanie HA, rozładunek): drabina stoi w miejscu.
+            # `_can_write()` jest wtedy fałszywe, ale nikt nie cofnął zgody — stop `consent_revoked` z rekordem,
+            # zgłoszeniem i pilnym raportem byłby nieprawdą i wymagałby ręcznego ponowienia po przeładowaniu.
+            # Żaden zapis też nie idzie (wykonawca i tak go odmawia); krok podejmie następny wykonawca.
+            return
         now = self._utcnow()
         if self.ladder is None:
             self.ladder = Ladder(self._start, self._params, device_key=key, profile_hash=self._profile_hash())
@@ -399,12 +405,13 @@ class VerificationRunner:
             # Powód stopu w rekordzie ma mówić, co się stało:
             # * ramka wyszła i odczyt zwrotny był inny — `readback_mismatch`, cokolwiek działo się potem (to
             #   najważniejszy fakt o urządzeniu);
-            # * wykonawca stanął w trakcie (przeładowanie, zatrzymanie HA, wyłączenie, wycofanie profilu), a zapis
-            #   nie dał wyniku — bez stopu, jak przy własnym sterowniku: nic nie odczytano źle i nikt nie cofnął
-            #   zgody, a stop w rekordzie wymagałby ręcznego ponowienia po zwykłym przeładowaniu. Szczebel zostaje
-            #   w toku; ten sam zapis (bieżąca wartość, ponownie) pójdzie po wznowieniu;
-            # * prawo zapisu cofnięte naprawdę (zgoda konta, przełącznik, inny sposób sterowania) —
-            #   `consent_revoked`, także gdy wykonawca nie wysłał przez to ramki (None);
+            # * wykonawca chwilowo stanął w trakcie (przeładowanie, zatrzymanie HA, rozładunek), a zapis nie dał
+            #   wyniku — bez stopu, jak przy własnym sterowniku: nic nie odczytano źle i nikt nie cofnął zgody,
+            #   a stop w rekordzie wymagałby ręcznego ponowienia po zwykłym przeładowaniu. Szczebel zostaje
+            #   w toku (kolejne kroki też stoją — początek `_step`); ten sam zapis (bieżąca wartość, ponownie)
+            #   pójdzie po wznowieniu;
+            # * prawo zapisu cofnięte naprawdę (zgoda konta, przełącznik, inny sposób sterowania, wycofany
+            #   profil) — `consent_revoked`, także gdy wykonawca nie wysłał przez to ramki (None);
             # * reszta — wynik zapisu.
             if result is False:
                 lad.write_result(False, now)

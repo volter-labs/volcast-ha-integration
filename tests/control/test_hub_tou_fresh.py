@@ -1276,3 +1276,97 @@ async def test_rerun_follows_at_once_when_nobody_waits_for_the_lock(make_hass, i
         assert passes == [True, True]                        # dwa przebiegi, każdy pod zamkiem
     finally:
         await h.close()
+
+
+# ── wyłączenie wpisu: zamrożenie przed powrotem — żaden cykl nie rusza po powrocie, przed zatrzymaniem ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", ["sends_frames", "fails_without_a_frame"])
+async def test_tick_fired_during_the_restore_on_disable_writes_nothing_after_it(make_hass, issues, restore):
+    """Licznik cyklu wystrzelił W TRAKCIE powrotu przy wyłączeniu wpisu. Bez zamrożenia czekałby na zamek i ruszył
+    zaraz po powrocie, przed zatrzymaniem wykonawcy: po powrocie nieudanym (bez ramki) przejąłby falownik i zapisał
+    plan tuż przed końcem."""
+    from custom_components.volcast.control import runtime as rt_mod
+
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)                                   # jest co pisać: plan czeka
+        h.clock.advance(3700.0)
+        h.hub.scan(tele(h))
+        await h.conn.async_poll()
+        if restore == "fails_without_a_frame":
+            busy_hub(h, 0.6)                                 # krótkie czekanie powrotu poza cyklem nie wystarcza
+        passes, tick, fired = [], h.ex._tick_locked, []
+
+        async def counted():
+            passes.append(1)
+            await tick()
+        h.ex._tick_locked = counted
+        after = []
+
+        def fire():
+            if not fired:
+                fired.append(asyncio.ensure_future(h.ex.async_tick()))
+            after.append(len(h.service_writes()))            # ramki do końca odczytu powrotu
+        during_refresh(h, fire)
+
+        async def telemetry_stop():                          # jak prawdziwe: kilka obiegów pętli między
+            for _ in range(5):                               # powrotem a zatrzymaniem wykonawcy
+                await asyncio.sleep(0)
+        rt = rt_mod.ControlRuntime(h.ex, None, SimpleNamespace(async_stop=telemetry_stop), None, None, {}, 8000.0,
+                                   direct=h.conn)
+        n = len(h.service_writes())
+        await rt_mod.async_unload_control(h.hass, rt, restore=True)
+        await asyncio.gather(*fired)
+        restored = len(h.service_writes()) - n
+        assert fired and passes == []                        # tik z czasu powrotu nie zrobił przebiegu
+        if restore == "sends_frames":
+            assert restored > 0 and not h.ex.owned
+        else:
+            assert restored == 0 and h.ex.owned              # powrót się nie udał — i NIC po nim nie poszło
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_restore_callers_that_keep_the_executor_running_are_not_frozen(make_hass, issues):
+    """Zamrożenie należy do ścieżek, które potem zatrzymują wykonawcę (wyłączenie i usunięcie wpisu). Wybór własnego
+    sterownika i wycofanie profilu wołają ten sam powrót, ale wykonawca działa dalej i ponawia co cykl."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        block_refresh(h, range(TOU_LO, TOU_HI + 1))          # powrót się nie uda — wykonawca musi ponawiać
+        await h.ex.async_restore_now()
+        assert h.ex.owned and h.ex._frozen is False
+        reloads = []
+        await h.ex.async_withdraw(lambda: reloads.append(1))
+        assert h.ex.owned and h.ex._frozen is False and reloads == []
+        h.hub.serve()
+        await h.cycle(61.0, scan=tele(h))                    # następny cykl oddaje falownik i dopiero przeładowuje
+        assert not h.ex.owned and reloads == [1]
+    finally:
+        h.ex._withdrawn = False
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_read_proof_refusal_is_lifted_and_its_issue_cleared_once_the_flag_is_readable(make_hass, issues):
+    h = HubHarness(make_hass, words=minimal_words())
+    drop_queue_flag(h)
+
+    async def no_wait(_delay):
+        return None
+    h.conn._sleep = no_wait
+    try:
+        await h.conn.async_start()
+        issue = f"{direct_mod.HUB_PROOF}_{h.entry.entry_id}"
+        assert h.conn.refused() == direct_mod.HUB_PROOF and issue not in issues.deleted
+        for a in h.hub.entities:
+            h.hub.sensor(a)._update_staged = False           # np. aktualizacja, po której flaga znów jest
+        await h.conn._retry_task
+        assert h.conn.refused() is None and h.conn.identity == "confirmed"
+        assert issue in issues.deleted and issues.keys().count(direct_mod.HUB_PROOF) == 1
+    finally:
+        await h.close()
