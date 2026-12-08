@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 
@@ -372,6 +373,230 @@ async def test_network_transport_control_write_without_a_fresh_reading_is_unchan
         h.conn.async_read_fresh = none
         n = len(deye_bank.writes)
         assert await h.ex.async_control_write() is None and len(deye_bank.writes) == n
+    finally:
+        await h.close()
+
+
+# ── po czekaniu na odczyt: wszystko, co mogło się zmienić, sprawdzane od nowa przed ramką ──
+
+
+def during_refresh(h, action) -> list:
+    """`action()` tuż po świeżym odczycie programów (czyli „w trakcie czekania”); zwraca listę wywołań."""
+    real, calls = h.conn.async_read_tou_fresh, []
+
+    async def wrapped(**kw):
+        calls.append(kw)
+        out = await real(**kw)
+        action()
+        return out
+    h.conn.async_read_tou_fresh = wrapped
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["consent", "local_switch"])
+async def test_consent_or_switch_turned_off_during_the_refresh_stops_the_control_write(make_hass, issues, field):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(30.0)
+        during_refresh(h, lambda: setattr(h.ex._state, field, False))
+        n = len(h.service_writes())
+        calls = count_writer(h)
+        assert await h.ex.async_control_write() is None     # bez ramki i nie „bez próby”
+        assert calls == [] and len(h.service_writes()) == n
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_ladder_leaving_the_control_write_rung_during_the_refresh_stops_the_control_write(make_hass, issues):
+    """Przerwanie albo ponowienie weryfikacji w trakcie czekania: drabina nie czeka już na ten zapis."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(30.0)
+        due = [True]
+        h.ex.verification = SimpleNamespace(plan_allowed=lambda: True, control_write_due=lambda: due[0])
+        during_refresh(h, lambda: due.__setitem__(0, False))
+        n = len(h.service_writes())
+        assert await h.ex.async_control_write() is None and len(h.service_writes()) == n
+    finally:
+        h.ex.verification = None
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_identity_not_read_in_time_on_the_hub_is_a_not_attempted_control_write(make_hass, issues):
+    """Zajęty hub nie odczytał czujników tożsamości w jej limicie: żadna ramka nie wyszła — ponowienie, nie stop."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(3700.0)                             # potwierdzenie tożsamości co godzinę
+        h.hub.scan(tele(h))
+        block_refresh(h, DEYE_V.modbus.identify_reads[0][:1])
+        block_refresh(h, [a for start, n, *_ in DEYE_V.modbus.identify_reads for a in range(start, start + n)])
+        n = len(h.service_writes())
+        assert await h.ex.async_control_write() is WRITE_NOT_ATTEMPTED
+        assert len(h.service_writes()) == n and h.conn.identity != "mismatch"
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_identity_mismatch_is_never_a_not_attempted_control_write(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        h.clock.advance(30.0)
+
+        async def mismatch():
+            h.conn.identity = "mismatch"
+            return False
+        h.io.async_identity_ok = mismatch
+        n = len(h.service_writes())
+        assert await h.ex.async_control_write() is None and len(h.service_writes()) == n
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["consent", "local_switch"])
+async def test_consent_or_switch_turned_off_during_the_refresh_stops_the_plan_write(make_hass, issues, field):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        during_refresh(h, lambda: setattr(h.ex._state, field, False))
+        n = len(h.service_writes())
+        calls = count_writer(h)
+        await h.cycle(3700.0, scan=tele(h))
+        assert calls == [] and len(h.service_writes()) == n and h.ex.last_decision.status != "write"
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_verification_gate_closed_during_the_refresh_stops_the_plan_write(make_hass, issues):
+    """Ponowienie weryfikacji („Napraw”) w trakcie czekania zamyka plan — decyzja po czekaniu czyta bramki od nowa."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        allowed = [True]
+        h.ex.verification = SimpleNamespace(plan_allowed=lambda: allowed[0])
+        during_refresh(h, lambda: allowed.__setitem__(0, False))
+        n = len(h.service_writes())
+        calls = count_writer(h)
+        await h.cycle(3700.0, scan=tele(h))
+        assert calls == [] and len(h.service_writes()) == n and h.ex.last_decision.status != "write"
+    finally:
+        h.ex.verification = None
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_second_decision_uses_the_clock_and_ages_from_after_the_wait(make_hass, issues):
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        busy_hub(h, 0.6)
+        real, seen = h.ex._tou_decision, []
+
+        def spy(rd, gates, tele_, now_mono, now_utc):
+            seen.append((now_mono, tele_.soc_age_s, tele_.previous_soc_gap_s, h.clock.now))
+            return real(rd, gates, tele_, now_mono, now_utc)
+        h.ex._tou_decision = spy
+        await h.cycle(3700.0, scan=tele(h))
+        (m1, age1, gap1, _), (m2, age2, gap2, at2) = seen
+        waited = m2 - m1
+        assert waited > 14.0 and m2 == pytest.approx(at2)            # zegar drugiej decyzji = chwila decyzji
+        assert age2 == pytest.approx(age1 + waited)                  # ta sama próbka, starsza o czekanie
+        assert gap2 == gap1                                          # odniesienie skoku SoC: próbka cyklu
+    finally:
+        await h.close()
+
+
+# ── cykl, którego odświeżenie się nie udało, nie powtarza się od razu ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled, passes", [(True, 1), (False, 2)])
+async def test_tick_requested_during_a_failed_refresh_waits_for_the_next_cycle(make_hass, issues, stalled, passes):
+    """Tik zgłoszony w trakcie cyklu (plan, zgoda, przełącznik) prosi o powtórkę zaraz po nim. Po nieudanym
+    odświeżeniu powtórka czekałaby na hub jeszcze raz pod tym samym zamkiem — bierze ją następny cykl. Gdy
+    odświeżenie się udało, powtórka idzie jak dotąd."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        await _new_plan(h)
+        if stalled:
+            block_refresh(h, range(TOU_LO, TOU_HI + 1))
+        real, calls = h.conn.async_read_tou_fresh, []
+
+        async def wrapped(**kw):
+            calls.append(kw)
+            if len(calls) == 1:
+                await h.ex.async_tick()                     # tik w trakcie cyklu: prośba o powtórkę
+                await _new_plan(h, shifted_plan())          # i nowy plan — powtórka miałaby co pisać
+            return await real(**kw)
+        h.conn.async_read_tou_fresh = wrapped
+        tick, runs = h.ex._tick_locked, []
+
+        async def counted():
+            runs.append(1)
+            await tick()
+        h.ex._tick_locked = counted
+        await h.cycle(3700.0, scan=tele(h))
+        assert len(runs) == passes and len(calls) == 1
+    finally:
+        await h.close()
+
+
+# ── próg wieku liczony PRZED odczytem stanu; oddanie w cyklu z czekaniem cyklu ──
+
+
+@pytest.mark.asyncio
+async def test_decision_age_is_not_renewed_by_a_read_that_lands_after_the_image(make_hass, issues):
+    """Czujnik odczytany ponownie PO tym, jak odczyt stanu wziął jego słowo do obrazu: nowy dowód nie dotyczy
+    słowa w obrazie — wiek liczy się od dowodu sprzed odczytu stanu."""
+    h = await _hub(make_hass)
+    try:
+        h.clock.advance(30.0)
+        transport, poll = h.conn.client.transport, h.conn._poll
+
+        async def slow():
+            out = await poll()                               # obraz ze słowami odczytanymi „teraz”
+            h.clock.advance(21.0)
+            for addr, n in ((146, 1), (148, 12), (166, 12)):
+                await transport.read_fresh(addr, n, max_age_s=0, timeout_s=5)
+            return out
+        h.conn._poll = slow
+        assert await h.conn.async_read_tou_fresh(**CYCLE) is None
+        assert h.clock.now - transport.refreshed_at_mono(range(166, 178)) < 1.0      # dowody są już nowe
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_handback_restore_in_a_cycle_waits_out_a_busy_hub(make_hass, issues):
+    """Oddanie po obcym sterowaniu wykrytym w tym samym cyklu (`_handback_pending`): powrót z nastawami cyklu."""
+    h = await _hub(make_hass)
+    try:
+        await _owned(h)
+        busy_hub(h, 0.6)
+        real, fired = h.ex._note_drift, []
+
+        def drift(rd, now_mono, **kw):
+            if not kw.get("fresh_tou") and not fired:
+                fired.append(1)
+                h.ex._handback_pending = True               # profil z przełącznikiem: obce sterowanie = oddanie
+                return True
+            return real(rd, now_mono, **kw)
+        h.ex._note_drift = drift
+        await h.cycle(61.0, scan=tele(h))
+        assert fired and not h.ex.owned and h.ex.last_decision.status == "restore"
     finally:
         await h.close()
 

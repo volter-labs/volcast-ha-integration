@@ -287,6 +287,28 @@ def test_control_write_wait_starts_again_after_a_retry_and_after_a_restart():
     assert back.state.state == RUNNING                     # limit żyje tylko w pamięci
 
 
+def test_not_attempted_limit_runs_on_the_callers_monotonic_clock():
+    """Limit żyje tylko w pamięci: skok czasu ściennego (NTP po starcie HA) nie może skończyć szczebla."""
+    lad = started(1)
+    t = to_trial_end(lad)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t, mono_s=100.0)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t + timedelta(hours=3), mono_s=160.0)      # zegar ścienny skoczył
+    assert (lad.state.rung, lad.state.state) == (4, RUNNING)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t + timedelta(hours=3, seconds=1), mono_s=100.0 + 599.0)
+    assert lad.state.state == RUNNING
+    lad.write_result(WRITE_NOT_ATTEMPTED, t + timedelta(hours=3, seconds=2), mono_s=100.0 + 600.0)
+    assert (lad.state.state, lad.state.stop_reason) == (STOPPED, "read_failed")
+
+
+def test_not_attempted_limit_counts_all_the_time_since_the_first_such_result():
+    """Także przerwę, w której wołający nie próbował (łącze niegotowe po pierwszym wyniku „bez próby”)."""
+    lad = started(1)
+    t = to_trial_end(lad)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t, mono_s=0.0)
+    lad.write_result(WRITE_NOT_ATTEMPTED, t + timedelta(minutes=10), mono_s=600.0)   # druga próba po 10 min
+    assert (lad.state.state, lad.state.stop_reason) == (STOPPED, "read_failed")
+
+
 def test_not_attempted_outside_the_control_write_rung_changes_nothing():
     lad = started(1)
     before = lad.to_record()

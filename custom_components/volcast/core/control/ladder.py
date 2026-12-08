@@ -76,6 +76,8 @@ class _NotAttempted:
 
 
 WRITE_NOT_ATTEMPTED = _NotAttempted()
+# Wynik `executor.async_control_write`: True/False — odczyt zwrotny równy/różny, None — bez potwierdzonego wyniku.
+ControlWriteResult = bool | None | _NotAttempted
 # Zmiana właściciela w próbie (szczebel 3) = nowa baza; stop dopiero przy tej liczbie serii zmian. Seria to
 # okno `CHANGE_SERIES_GAP` od jej POCZĄTKU (nie od poprzedniej zmiany): sterownik zapisujący co kilka minut
 # otwiera nową serię co 10 min i zostaje zatrzymany w ok. 20 min, a nie trwa jako jedna seria bez końca.
@@ -123,7 +125,9 @@ class LadderState:
     measured_w: int | None = None
     deviation_pct: float | None = None
     samples: list = field(default_factory=list)   # (moc ładowania W, SoC %) — tylko w pamięci
-    write_wait_since: datetime | None = None  # pierwszy zapis kontrolny „bez próby” tego podejścia — tylko w pamięci
+    # pierwszy zapis kontrolny „bez próby” tego podejścia: sekundy zegara wołającego (monotonicznego) — tylko
+    # w pamięci, więc bez czasu ściennego (skok zegara po starcie HA nie może skończyć szczebla)
+    write_wait_since: float | None = None
 
 
 def device_key(salt: bytes, identity: str) -> str:
@@ -279,20 +283,25 @@ class Ladder:
         elif not given and self._active() and s.rung >= RUNG_CONTROL_WRITE and not self._waiting_for_consent():
             self._stop(CONSENT_REVOKED, now)
 
-    def write_result(self, readback_equal: bool | None | _NotAttempted, now: datetime) -> None:
+    def write_result(self, readback_equal: ControlWriteResult, now: datetime, *,
+                     mono_s: float | None = None) -> None:
         """Wynik zapisu kontrolnego: True = odczyt zwrotny równy, False = różny, None = bez potwierdzonego
         wyniku (zapis wysłany albo niepewny, odczyt nieudany) — stop od razu.
 
         `WRITE_NOT_ATTEMPTED` = żadna ramka nie wyszła: szczebel zostaje w toku, wołający ponawia w następnym
-        kroku. Stop `read_failed` dopiero, gdy od PIERWSZEGO takiego wyniku tego podejścia minie `READ_TIMEOUT`
-        bez próby, która doszła do skutku (czekanie szczebla na gotowe łącze — bez wyniku — limitu nie zużywa)."""
+        kroku. Stop `read_failed`, gdy taki wynik przychodzi `READ_TIMEOUT` albo później po PIERWSZYM takim
+        wyniku tego podejścia (wejścia na szczebel) — liczy się cały czas od niego, także gdy wołający w tym
+        czasie nie próbował (łącze niegotowe); czekanie PRZED pierwszym takim wynikiem limitu nie zużywa.
+        `mono_s` — zegar monotoniczny wołającego w sekundach (limit żyje tylko w pamięci); bez niego czas z `now`
+        (maszyna stanów sama zegara nie ma)."""
         if not (self.state.rung == RUNG_CONTROL_WRITE and self.state.state == RUNNING):
             return
         if readback_equal is WRITE_NOT_ATTEMPTED:
             s = self.state
+            at = float(mono_s) if mono_s is not None else now.timestamp()
             if s.write_wait_since is None:
-                s.write_wait_since = now
-            elif now - s.write_wait_since >= READ_TIMEOUT:
+                s.write_wait_since = at
+            elif at - s.write_wait_since >= READ_TIMEOUT.total_seconds():
                 self._stop(READ_FAILED, now)
             return
         if readback_equal is True and not self.params.window:

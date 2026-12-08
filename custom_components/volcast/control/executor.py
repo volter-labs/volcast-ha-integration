@@ -164,7 +164,7 @@ from ..core.control.conflict import drifted_keys
 from ..core.control.cycle import (BLOCKED, DRY_RUN, ERROR, IDLE, WRITE, ControlMemory, CycleDecision, Gates, Limits,
                                   Telemetry, commit, decide_cycle, same_value)
 from ..core.control.group_writes import GROUP_KEYS, GroupReport, async_run_group_writes, order_group
-from ..core.control.ladder import WRITE_NOT_ATTEMPTED
+from ..core.control.ladder import WRITE_NOT_ATTEMPTED, ControlWriteResult
 from ..core.control.readings import RawState, normalize_readings
 from ..core.control.select import ProfileChoice, control_verified
 from ..core.control.takeover import FOREIGN_PAUSE_S, first_change_takes_over, is_foreign_change
@@ -310,6 +310,14 @@ def _is_tou_key(key) -> bool:
     return isinstance(key, str) and (key.startswith("tou.") or key == EN_KEY)
 
 
+def _older(tele: Telemetry, by_s: float) -> Telemetry:
+    """Ta sama próbka telemetrii oglądana `by_s` sekund później: wartości bez zmian, wiek większy."""
+    def age(v):
+        return v + by_s if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+    return replace(tele, soc_age_s=age(tele.soc_age_s), pv_age_s=age(tele.pv_age_s),
+                   load_age_s=age(tele.load_age_s), battery_age_s=age(tele.battery_age_s))
+
+
 class VolcastExecutor:
     def __init__(self, hass, entry, *, choice: ProfileChoice | None, mapped: Mapping[str, str],
                  rated_power_w: float | None, store: ControlStore, writer=None,
@@ -347,6 +355,7 @@ class VolcastExecutor:
         self._lock = lock if lock is not None else asyncio.Lock()
         self._running = False
         self._rerun = False
+        self._tou_refresh_failed = False               # hub: odświeżenie programów w tym przebiegu bez odczytu
         self._stopped = False
         self._frozen = False                          # przed przeładowaniem: bez cykli, powrót dozwolony
         self._started = False
@@ -588,16 +597,22 @@ class VolcastExecutor:
             self._verify_restore = True
         await self.async_tick()
 
-    async def async_control_write(self):
+    async def async_control_write(self) -> ControlWriteResult:
         """Zapis kontrolny drabiny: bieżący tryb falownika zapisany ponownie i odczytany z powrotem.
 
         True = odczyt zwrotny równy, False = różny albo odmowa, None = bez wyniku (brak potwierdzonej
         tożsamości, odczytu trybu albo błąd łącza — także po wysłanej ramce). Bez własności i migawki —
         wartość się nie zmienia.
 
-        `WRITE_NOT_ATTEMPTED` (hub HA, okna czasowe): brak świeżego bloku programów — zwracane w jednym miejscu,
-        PRZED pisarzem, więc żadna ramka nie wyszła; drabina ponawia w następnym cyklu zamiast stopu. Każdy
-        wynik po wywołaniu pisarza to True, False albo None."""
+        `WRITE_NOT_ATTEMPTED` (hub HA, okna czasowe): hub nie dał w czasie odczytu — tożsamości (bez wykrytej
+        niezgodności) albo świeżego bloku programów. Zwracane wyłącznie PRZED pisarzem, więc żadna ramka nie
+        wyszła; drabina ponawia w następnym cyklu zamiast stopu. Każdy wynik po wywołaniu pisarza to True,
+        False albo None.
+
+        Po czekaniu na odczyt (do ok. 40 s) wszystko, co mogło się w tym czasie zmienić, jest sprawdzane od
+        nowa, zanim pójdzie ramka: tryb „tylko plan”, zatrzymanie/wyłączenie/wycofanie, zgoda konta, przełącznik
+        i wybrany sposób sterowania (`verification_can_write`) oraz to, czy drabina nadal czeka na ten zapis
+        (`control_write_due`). Wynik wtedy to None bez ramki, jak dotąd przy zatrzymaniu."""
         if self._profile is None or self._stopped or self._frozen or self._disabled or self._withdrawn \
                 or not writes_allowed(self._profile):     # profil z feedu: tylko odczyt
             return None
@@ -611,13 +626,18 @@ class VolcastExecutor:
             rd = self.io.read(self._utcnow())
             if direct is not None:
                 if not await direct.async_identity_ok():
-                    return None
+                    # Hub: tożsamość nieodczytana w czasie (zajęty hub) to brak próby — ponowienie w następnym
+                    # cyklu. Wykryta niezgodność urządzenia, odmowa połączenia i każdy inny transport: jak dotąd.
+                    conn = direct.conn
+                    retry = (hub_tou and conn.client is not None and conn.refused() is None
+                             and conn.identity != "mismatch" and not self._control_write_cancelled())
+                    return WRITE_NOT_ATTEMPTED if retry else None
                 # Hub HA (okna czasowe): słowo programu do ponownego zapisu ze świeżego bloku programów — sam
                 # wystarcza (słowa po naszym zapisie z definicji, nowy odczyt); odczyt „po zapisie” liczony z wieku
                 # telemetrii nic tu nie dodaje.
                 rd = await (self._fresh_tou_reading(TOU_REFRESH_CYCLE) if hub_tou
                             else self._fresh_direct_reading(rd))
-                if self._state.plan_only or self._writes_halted:
+                if self._control_write_cancelled():
                     return None                       # zmiana w trakcie czekania na odczyt — bez zapisu
                 if rd is None:
                     # Hub: czujniki programów nie odświeżyły się w czasie (zajęty hub) — nic nie wysłano.
@@ -643,6 +663,15 @@ class VolcastExecutor:
             # Pisarz rejestrów potwierdza odczytem zwrotnym; w trybie encji — stan encji po usłudze.
             return True if direct is not None else self.io.read(self._utcnow()).readings.get("mode") == current
         return None if out == WRITE_ERROR else False
+
+    def _control_write_cancelled(self) -> bool:
+        """Po czekaniu na odczyt: czy zapis kontrolny stracił podstawę — tryb „tylko plan”, zatrzymanie,
+        wyłączenie albo wycofanie profilu, cofnięta zgoda konta albo przełącznik, inny sposób sterowania,
+        drabina już nie na szczeblu zapisu kontrolnego (przerwanie, ponowienie)."""
+        if self._state.plan_only or self._writes_halted or not self.verification_can_write():
+            return True
+        due = getattr(self.verification, "control_write_due", None)
+        return callable(due) and not due()
 
     def _tou_control_write(self, rd: Reading) -> list:
         """Okna czasowe (tylko tryb bezpośredni): bieżące słowo SoC pierwszego programu zapisane ponownie.
@@ -1474,7 +1503,11 @@ class VolcastExecutor:
         return "resumed"
 
     async def async_restore_now(self) -> None:
-        """Usuwanie wpisu: przywróć tryb bazowy, jeśli to my zmienialiśmy nastawy."""
+        """Usuwanie wpisu: przywróć tryb bazowy, jeśli to my zmienialiśmy nastawy.
+
+        Na zamek wykonawcy czeka bez limitu — także na cykl albo zapis kontrolny w toku, razem z ich czekaniem
+        na hub HA (granice: komentarz przy `TOU_FRESH_CYCLE_TIMEOUT_S`). Własne odświeżenie czujników programów
+        robi z krótkimi nastawami (`TOU_REFRESH_DEFAULT`)."""
         if self._disabled:
             return
         try:
@@ -1551,6 +1584,7 @@ class VolcastExecutor:
                 return
             for _ in range(1 + _MAX_RERUNS):
                 self._rerun = False
+                self._tou_refresh_failed = False
                 try:
                     await self._tick_locked()
                 except Exception as err:  # noqa: BLE001 — pętla nie może umrzeć
@@ -1559,7 +1593,10 @@ class VolcastExecutor:
                     await self._async_brake_after_error()
                     self._count(self.last_decision)
                 self._close_foreign_issue()
-                if not self._rerun or self._stopped or self._frozen:
+                if not self._rerun or self._stopped or self._frozen or self._tou_refresh_failed:
+                    # Hub nie odświeżył czujników programów w tym przebiegu: powtórka od razu czekałaby znowu
+                    # (zamek wykonawcy trzymany wielokrotność czekania) i znowu bez odczytu. To, o co prosił tik
+                    # zgłoszony w trakcie (plan, zgoda, przełącznik), jest w stanie — bierze je następny cykl.
                     break
 
     def _read(self, now_utc) -> Reading:
@@ -2130,6 +2167,7 @@ class VolcastExecutor:
         fresh = await self._direct.conn.async_read_tou_fresh(max_age_s=refresh.max_age_s,
                                                              timeout_s=refresh.timeout_s)
         if fresh is None:
+            self._tou_refresh_failed = True          # ten przebieg cyklu już nie powtarza się od razu
             return None
         rd = self.io.read(self._utcnow())
         return rd if rd.source is fresh else None
@@ -2155,9 +2193,7 @@ class VolcastExecutor:
         if d.status == WRITE and self._hub_tou:
             # Hub HA: przed zapisem świeży blok programów (cykl bez zapisu nie odświeża niczego). Najpierw obca
             # zmiana widoczna dopiero w nim (przejęcie = pauza, koniec cyklu), potem decyzja liczona od nowa na
-            # nim przez te same bramki; migawka przy przejęciu i słowa ramek — z niego. Telemetria (`tele`)
-            # zostaje z cyklu: świeży odczyt ma ją taką samą albo nowszą, a strażnik skoku SoC liczy od próbki
-            # cyklu.
+            # nim; migawka przy przejęciu i słowa ramek — z niego.
             fresh = await self._fresh_tou_reading(TOU_REFRESH_CYCLE)
             if self._writes_halted:
                 # Wycofanie, `freeze` albo zatrzymanie w trakcie czekania (do ~40 s): żaden zapis planu.
@@ -2169,6 +2205,18 @@ class VolcastExecutor:
                 self._finish(d)
                 await self._after_direct_cycle(d)
                 return
+            # Czekanie trwało do ok. 40 s — druga decyzja nie może stać na wartościach sprzed niego: zegar (slot
+            # planu „teraz”, odstępy zapisów) i bramki (zgoda, przełącznik, tryb, weryfikacja — ponowienie drabiny
+            # w trakcie czekania zamyka plan) czytane od nowa. Telemetria zostaje z cyklu, bo strażnik skoku SoC
+            # liczy od próbki cyklu (`_remember_soc` już ją przyjął — nowa próbka porównałaby się sama ze sobą),
+            # a świeży odczyt ma ją taką samą albo nowszą; jej wiek rośnie o czas czekania, żeby bramka wieku
+            # stanu liczyła chwilę decyzji.
+            waited = max(0.0, self._clock() - now_mono)
+            now_mono, now_utc = now_mono + waited, self._utcnow()
+            gates = self._gates()
+            if self._direct.trial:
+                gates = replace(gates, control_mode=self.io.kind, verified=False)
+            tele = _older(tele, waited)
             taken = self._note_drift(fresh, now_mono, fresh_tou=True)
             if self._sync_tou_written() or taken:
                 await self._async_save("control state")

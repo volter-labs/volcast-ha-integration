@@ -665,10 +665,65 @@ def tou_env(monkeypatch, results=()):
     ex = FakeExecutor(io, profile=DEYE_V)
     ex.control_results = list(results)
     env = Env(monkeypatch, ex, start=4)
-    env.runner = VerificationRunner(SimpleNamespace(data={}), SimpleNamespace(entry_id="e1", options={}), ex,
-                                    params=ver_mod.default_params(DEYE_V), start_rung=4, salt=SALT,
-                                    utcnow=env.clock, track_point=lambda hass, action, when: (lambda: None))
+    env.mono = None                                  # None = zegar monotoniczny idzie razem ze ściennym
+    env.runner = VerificationRunner(
+        SimpleNamespace(data={}), SimpleNamespace(entry_id="e1", options={}), ex,
+        params=ver_mod.default_params(DEYE_V), start_rung=4, salt=SALT, utcnow=env.clock,
+        track_point=lambda hass, action, when: (lambda: None),
+        monotonic=lambda: env.clock.now.timestamp() if env.mono is None else env.mono)
     return env
+
+
+@pytest.mark.asyncio
+async def test_runner_not_attempted_limit_ignores_a_wall_clock_step(monkeypatch):
+    env = tou_env(monkeypatch)
+    env.ex.control_result = WRITE_NOT_ATTEMPTED
+    env.mono = 1000.0
+    await env.runner.async_start()
+    env.mono = 1060.0
+    await env.step(hours=5)                          # NTP: zegar ścienny przeskakuje o godziny
+    assert env.state == (4, RUNNING) and env.created == []
+    env.mono = 1000.0 + 600.0
+    await env.step(seconds=60)
+    assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == "read_failed"
+
+
+@pytest.mark.asyncio
+async def test_runner_does_not_repeat_the_step_at_once_after_a_not_attempted_control_write(monkeypatch):
+    """Sygnał cyklu w trakcie zapisu prosi o powtórkę kroku; po wyniku „bez próby” powtórka czeka na następny
+    cykl — trzy próby z rzędu trzymałyby zamek wykonawcy trzy razy dłużej."""
+    env = tou_env(monkeypatch)
+    env.ex.control_result = WRITE_NOT_ATTEMPTED
+
+    def signal():
+        env.runner._again = True
+    env.ex.on_control_write = signal
+    await env.runner.async_start()
+    assert env.ex.control_writes == [1] and env.state == (4, RUNNING)
+    await env.step(seconds=60)
+    assert env.ex.control_writes == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_runner_consent_withdrawn_during_the_control_write_stops_as_consent_revoked(monkeypatch):
+    env = tou_env(monkeypatch, [None])               # wykonawca nie wysłał ramki: zgoda cofnięta w trakcie czekania
+
+    def revoke():
+        env.ex.can_write = False
+    env.ex.on_control_write = revoke
+    await env.runner.async_start()
+    assert env.state == (4, STOPPED) and env.runner.ladder.state.stop_reason == "consent_revoked"
+
+
+@pytest.mark.asyncio
+async def test_runner_control_write_is_due_only_while_the_rung_runs(monkeypatch):
+    env = tou_env(monkeypatch, [WRITE_NOT_ATTEMPTED, None])
+    seen = []
+    env.ex.on_control_write = lambda: seen.append(env.runner.control_write_due())
+    await env.runner.async_start()
+    assert seen == [True] and env.runner.control_write_due()
+    await env.step(seconds=60)                       # wysłany bez potwierdzenia — stop
+    assert env.state == (4, STOPPED) and not env.runner.control_write_due()
 
 
 @pytest.mark.asyncio

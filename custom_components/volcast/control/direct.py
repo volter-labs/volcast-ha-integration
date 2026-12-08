@@ -108,10 +108,15 @@ TOU_FRESH_TIMEOUT_S = 10.0
 # Hub odpytuje czujniki po jednym, w kolejce z resztą czujników użytkownika: sama bramka RS485 (150 ms przerwy
 # między zapytaniami) to ok. 5 s, ale przy ruchu ok. 3 zapytań/s od innych czujników odświeżenie trwa 10–19 s.
 # Czekanie 30 s NIE oznacza 30 s na odświeżenie: od odczytu pierwszego czujnika do decyzji jest najwyżej
-# `TOU_DECISION_MAX_AGE_S`; reszta czekania pokrywa tylko kolejkę huba PRZED pierwszym odczytem. Z czekaniem na
-# odpytywanie w toku (`fresh_wait_s`) jedno odświeżenie trzyma zamek wykonawcy i `_poll_lock` najwyżej ok. 40 s
-# (< `EXECUTOR_INTERVAL_S`); w cyklu jest zwykle jedno, drugie tylko przy powrocie po przerwanej sekwencji
-# zapisów. Tik zegara w trakcie cyklu nie startuje drugiego, a zatrzymanie czeka na zamek najwyżej
+# `TOU_DECISION_MAX_AGE_S`; reszta czekania pokrywa tylko kolejkę huba PRZED pierwszym odczytem.
+# Zamki: z czekaniem na odpytywanie w toku (`fresh_wait_s`) JEDNO odświeżenie trzyma zamek wykonawcy i
+# `_poll_lock` najwyżej ok. 40 s (wersja z jednym limitem 10 s: ok. 20 s). To nie jest limit całego przebiegu
+# pod zamkiem: przebieg cyklu może odświeżać dwa razy (zapis planu, a po przerwanej sekwencji zapisów powrót),
+# a tik zgłoszony w trakcie powtarza przebieg — do 3 przebiegów pod jednym zamkiem. Przebieg, którego
+# odświeżenie się NIE udało, już się nie powtarza (wykonawca, `_tou_refresh_failed`), więc hub, który nie
+# odpowiada, trzyma zamek najwyżej ok. 40 s na cykl; gdy odświeżenia się udają, górną granicą są 3 przebiegi po
+# dwa odświeżenia (ok. 240 s, dawniej ok. 120 s) plus czas samych zapisów, który i tak dominuje. Na ten zamek
+# czeka bez limitu powrót poza cyklem (`async_restore_now`); zatrzymanie i rozładunek czekają najwyżej
 # `STOP_WRITE_TIMEOUT_S` — tak jak dotąd.
 TOU_FRESH_CYCLE_MAX_AGE_S = 0.0
 TOU_FRESH_CYCLE_TIMEOUT_S = 30.0

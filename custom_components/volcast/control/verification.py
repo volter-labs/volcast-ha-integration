@@ -38,6 +38,7 @@ W logach tylko kody — nigdy klucz urządzenia, encje ani adresy.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import timedelta
 from typing import Any, Awaitable, Callable
 
@@ -50,7 +51,8 @@ from ..const import (DIRECT_POLL_S, DOMAIN, EXECUTOR_INTERVAL_S, ISSUE_VERIFICAT
                      SIGNAL_CONTROL_STATE_UPDATED, SIGNAL_CONTROL_UPDATED, VERIFY_TRIAL_HOURS, VERIFY_WINDOW_MAX_SOC, VERIFY_WINDOW_MIN, VERIFY_WINDOW_POWER_W)
 from ..core.control.cycle import DRY_RUN, WRITE
 from ..core.control.ladder import (RUNG_CONTROL_WRITE, RUNG_IDENTIFY, RUNG_READ, RUNG_TRIAL, RUNG_WINDOW,
-                                   RUNNING, STOPPED, VERIFIED, WAITING, Ladder, LadderParams, device_key)
+                                   RUNNING, STOPPED, VERIFIED, WAITING, WRITE_NOT_ATTEMPTED, Ladder, LadderParams,
+                                   device_key)
 from ..core.control.select import control_verified
 from ..core.control.tou_cycle import EN_KEY
 from ..core.engines.mode_setpoint import SLOT_POWER_KINDS
@@ -141,7 +143,7 @@ def _number(v: Any) -> float | None:
 class VerificationRunner:
     def __init__(self, hass, entry, executor, *, params: LadderParams, start_rung: int, salt: bytes,
                  on_urgent: Callable[[], Awaitable[Any]] | None = None, utcnow=dt_util.utcnow,
-                 track_point: Callable | None = None) -> None:
+                 track_point: Callable | None = None, monotonic: Callable[[], float] = time.monotonic) -> None:
         self._hass = hass
         self._entry = entry
         self._ex = executor
@@ -150,6 +152,7 @@ class VerificationRunner:
         self._salt = bytes(salt)
         self._on_urgent = on_urgent
         self._utcnow = utcnow
+        self._monotonic = monotonic                  # limit zapisu kontrolnego „bez próby” — nie czas ścienny
         self._track_point = track_point
         self.ladder: Ladder | None = None
         self._unsubs: list[Callable[[], None]] = []
@@ -157,6 +160,7 @@ class VerificationRunner:
         self._timer_at = None
         self._busy = False
         self._again = False
+        self._no_repeat = False                      # zapis kontrolny „bez próby”: następna próba w następnym cyklu
         self._stopped = False
         self._last_would: dict | None = None
         self._seen: dict | None = None               # rejestry zapisu z poprzedniego kroku (bezpośrednio)
@@ -343,12 +347,14 @@ class VerificationRunner:
         self._busy = True
         try:
             for _ in range(3):
-                self._again = False
+                self._again = self._no_repeat = False
                 try:
                     await self._step()
                 except Exception as err:  # noqa: BLE001 — drabina nie psuje sterowania
                     _LOGGER.warning("Volcast verification step failed (%s)", type(err).__name__)
-                if not self._again:
+                if not self._again or self._no_repeat:
+                    # Po zapisie kontrolnym „bez próby” (hub nie odświeżył czujników w czasie) krok nie powtarza
+                    # się od razu: trzy próby z rzędu trzymałyby zamek wykonawcy trzy razy dłużej.
                     break
         finally:
             self._busy = False
@@ -389,7 +395,11 @@ class VerificationRunner:
             result = await self._ex.async_control_write()
             if self._parked() or self._stopped:
                 return                               # własny sterownik albo rozładunek w trakcie zapisu — bez stopu
-            lad.write_result(result, now)
+            # Zgoda albo przełącznik cofnięte w trakcie czekania na odczyt: wykonawca nie wysłał ramki (None),
+            # a powodem stopu jest cofnięta zgoda, nie „odczyt nieudany” (wynik poniżej trafia już w stop).
+            lad.consent(self._can_write(), now)
+            self._no_repeat = result is WRITE_NOT_ATTEMPTED
+            lad.write_result(result, now, mono_s=self._monotonic())
         if self._stopped:
             return
         if lad.state.rung == RUNG_WINDOW and lad.state.state == WAITING and self._window_ok(rd):
@@ -399,6 +409,13 @@ class VerificationRunner:
                     now, minutes=self._params.window_minutes, power_w=self._params.window_power_w,
                     base=self._ex.schedule))
         await self._after(before)
+
+    def control_write_due(self) -> bool:
+        """Czy drabina nadal czeka na wynik zapisu kontrolnego (szczebel 4 w toku) — wykonawca pyta o to tuż przed
+        ramką, po czekaniu na świeży odczyt: przerwanie, ponowienie albo stop w tym czasie = bez ramki."""
+        lad = self.ladder
+        return (lad is not None and not self._stopped and not self._parked()
+                and lad.state.rung == RUNG_CONTROL_WRITE and lad.state.state == RUNNING)
 
     def _can_write(self) -> bool:
         return (writes_allowed(self._ex.profile) and bool(self._ex.verification_can_write())
