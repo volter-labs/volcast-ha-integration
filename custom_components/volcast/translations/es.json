@@ -814,7 +814,13 @@
         "name": "Antigüedad de la previsión"
       },
       "discovery": {
-        "name": "Descubrimiento de la instalación"
+        "name": "Descubrimiento de la instalación",
+        "state": {
+          "pending": "Pendiente",
+          "found": "Inversor encontrado",
+          "no_inverter": "Ningún inversor encontrado",
+          "failed": "Descubrimiento fallido"
+        }
       },
       "control_plan": {
         "name": "Plan"

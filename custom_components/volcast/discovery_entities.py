@@ -8,13 +8,13 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.button import ButtonEntity
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import DOMAIN, SIGNAL_DISCOVERY_UPDATED
-from .core.discovery.report import compact_attributes, summarize
+from .core.discovery.report import STATES, compact_attributes, discovery_state
 
 
 def _device_info(entry_id: str) -> dict[str, Any]:
@@ -36,10 +36,13 @@ class VolcastDiscoverySensor(SensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:magnify-scan"
     _attr_should_poll = False
+    # Stan to kod z tłumaczeniami (strings.json); opis po angielsku siedzi w atrybucie `summary`.
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = STATES
     # Atrybuty raportu nie trafiają do rekordera — to migawka, nie historia.
     _unrecorded_attributes = frozenset({
         "inverters", "price_platforms", "max_history_days", "loggers", "errors",
-        "schema", "generated_at", "truncated",
+        "schema", "generated_at", "truncated", "summary",
     })
 
     def __init__(self, runner, entry_id: str) -> None:
@@ -50,8 +53,7 @@ class VolcastDiscoverySensor(SensorEntity):
 
     @property
     def native_value(self) -> str:
-        report = self._runner.report
-        return summarize(report) if report else "pending"
+        return discovery_state(self._runner.report)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

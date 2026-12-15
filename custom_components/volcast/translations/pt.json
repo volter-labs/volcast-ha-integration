@@ -814,7 +814,13 @@
         "name": "Idade da previsão"
       },
       "discovery": {
-        "name": "Deteção da instalação"
+        "name": "Deteção da instalação",
+        "state": {
+          "pending": "Pendente",
+          "found": "Inversor encontrado",
+          "no_inverter": "Nenhum inversor encontrado",
+          "failed": "Deteção falhou"
+        }
       },
       "control_plan": {
         "name": "Plano"

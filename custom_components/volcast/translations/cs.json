@@ -814,7 +814,13 @@
         "name": "Stáří předpovědi"
       },
       "discovery": {
-        "name": "Zjišťování instalace"
+        "name": "Zjišťování instalace",
+        "state": {
+          "pending": "Čeká se",
+          "found": "Střídač nalezen",
+          "no_inverter": "Střídač nenalezen",
+          "failed": "Zjišťování selhalo"
+        }
       },
       "control_plan": {
         "name": "Plán"

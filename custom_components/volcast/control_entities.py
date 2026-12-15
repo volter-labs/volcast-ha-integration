@@ -70,6 +70,9 @@ def plan_slots_for_card(raw: dict | None, now: datetime) -> list[dict]:
                   key=lambda s: dt_util.parse_datetime(str(s.get("from"))) or now)
     out = []
     for s, r in zip(schedule.slots, raws):
+        # Serwer wysyła 24 h wstecz (wykonawca czyta `raw_plan`, nie ten atrybut) — karta ma tylko bieżący i przyszłe.
+        if s.end <= now:
+            continue
         out.append({
             "from": _utc(s.start), "to": _utc(s.end), "action": effective_action(s).value,
             "charge_source": s.charge_source, "discharge_purpose": s.discharge_purpose,

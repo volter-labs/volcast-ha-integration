@@ -321,6 +321,24 @@ ERROR_TIMEOUT = "timeout"
 ERROR_RUNNER_PREFIX = "runner:"
 
 
+# Stan sensora wykrywania: kod tłumaczony przez `translation_key` (szczegóły są w atrybucie `summary`).
+STATE_PENDING = "pending"
+STATE_FOUND = "found"
+STATE_NO_INVERTER = "no_inverter"
+STATE_FAILED = "failed"
+STATES = [STATE_PENDING, STATE_FOUND, STATE_NO_INVERTER, STATE_FAILED]
+
+
+def discovery_state(report: dict | None) -> str:
+    """Kod stanu sensora: pending (brak raportu), failed (błąd przebiegu), found / no_inverter."""
+    if not report:
+        return STATE_PENDING
+    errors = [e for e in report.get("errors") or [] if isinstance(e, str)]
+    if ERROR_TIMEOUT in errors or any(e.startswith(ERROR_RUNNER_PREFIX) for e in errors):
+        return STATE_FAILED
+    return STATE_FOUND if report.get("inverters") else STATE_NO_INVERTER
+
+
 def summarize(report: dict) -> str:
     errors = [e for e in report.get("errors") or [] if isinstance(e, str)]
     if ERROR_TIMEOUT in errors:
@@ -354,6 +372,7 @@ _ATTR_ERROR_TEXT = 256
 _ATTR_INVERTERS = 5
 _ATTR_MODELS = 5
 _ATTR_PLATFORMS = 10
+_ATTR_SUMMARY = 120
 
 
 def _cut(v, n: int = _ATTR_TEXT):
@@ -384,6 +403,8 @@ def compact_attributes(report: dict) -> dict:
                                  for s in report.get("energy_sensors") or []] or [0]),
         "loggers": len(((report.get("network") or {}).get("udp_48899") or {}).get("replies") or []),
         "errors": [_cut(str(e), _ATTR_ERROR_TEXT) for e in (report.get("errors") or [])[:5]],
+        # Szczegóły dawnego stanu tekstowego (liczba encji, historia, sieć) — stan sensora to teraz kod.
+        "summary": _cut(summarize(report), _ATTR_SUMMARY),
     }
     while _attr_size(out) > _ATTR_LIMIT and out["errors"]:
         out["errors"].pop()

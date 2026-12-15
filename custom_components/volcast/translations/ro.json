@@ -814,7 +814,13 @@
         "name": "Vechimea prognozei"
       },
       "discovery": {
-        "name": "Detectarea instalației"
+        "name": "Detectarea instalației",
+        "state": {
+          "pending": "În așteptare",
+          "found": "Invertor găsit",
+          "no_inverter": "Niciun invertor găsit",
+          "failed": "Detectarea a eșuat"
+        }
       },
       "control_plan": {
         "name": "Plan"

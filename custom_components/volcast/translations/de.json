@@ -814,7 +814,13 @@
         "name": "Prognosealter"
       },
       "discovery": {
-        "name": "Anlagenerkennung"
+        "name": "Anlagenerkennung",
+        "state": {
+          "pending": "Ausstehend",
+          "found": "Wechselrichter gefunden",
+          "no_inverter": "Kein Wechselrichter gefunden",
+          "failed": "Erkennung fehlgeschlagen"
+        }
       },
       "control_plan": {
         "name": "Plan"
