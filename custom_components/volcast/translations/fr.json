@@ -814,7 +814,13 @@
         "name": "Âge de la prévision"
       },
       "discovery": {
-        "name": "Détection de l'installation"
+        "name": "Détection de l'installation",
+        "state": {
+          "pending": "En attente",
+          "found": "Onduleur trouvé",
+          "no_inverter": "Aucun onduleur trouvé",
+          "failed": "Échec de la détection"
+        }
       },
       "control_plan": {
         "name": "Plan"

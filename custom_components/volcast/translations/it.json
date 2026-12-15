@@ -814,7 +814,13 @@
         "name": "Età della previsione"
       },
       "discovery": {
-        "name": "Rilevamento dell'impianto"
+        "name": "Rilevamento dell'impianto",
+        "state": {
+          "pending": "In attesa",
+          "found": "Inverter trovato",
+          "no_inverter": "Nessun inverter trovato",
+          "failed": "Rilevamento non riuscito"
+        }
       },
       "control_plan": {
         "name": "Piano"

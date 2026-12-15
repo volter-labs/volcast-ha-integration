@@ -814,7 +814,13 @@
         "name": "Leeftijd voorspelling"
       },
       "discovery": {
-        "name": "Installatiedetectie"
+        "name": "Installatiedetectie",
+        "state": {
+          "pending": "In afwachting",
+          "found": "Omvormer gevonden",
+          "no_inverter": "Geen omvormer gevonden",
+          "failed": "Detectie mislukt"
+        }
       },
       "control_plan": {
         "name": "Plan"

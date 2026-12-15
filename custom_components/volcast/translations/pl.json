@@ -814,7 +814,13 @@
         "name": "Wiek prognozy"
       },
       "discovery": {
-        "name": "Wykrywanie instalacji"
+        "name": "Wykrywanie instalacji",
+        "state": {
+          "pending": "Oczekuje",
+          "found": "Znaleziono falownik",
+          "no_inverter": "Nie znaleziono falownika",
+          "failed": "Wykrywanie nie powiodło się"
+        }
       },
       "control_plan": {
         "name": "Plan"

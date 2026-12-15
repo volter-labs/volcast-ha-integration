@@ -814,7 +814,13 @@
         "name": "Vek predpovede"
       },
       "discovery": {
-        "name": "Zisťovanie inštalácie"
+        "name": "Zisťovanie inštalácie",
+        "state": {
+          "pending": "Čaká sa",
+          "found": "Striedač nájdený",
+          "no_inverter": "Striedač nenájdený",
+          "failed": "Zisťovanie zlyhalo"
+        }
       },
       "control_plan": {
         "name": "Plán"

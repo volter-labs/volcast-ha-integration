@@ -814,7 +814,13 @@
         "name": "Forecast age"
       },
       "discovery": {
-        "name": "Installation discovery"
+        "name": "Installation discovery",
+        "state": {
+          "pending": "Pending",
+          "found": "Inverter found",
+          "no_inverter": "No inverter found",
+          "failed": "Discovery failed"
+        }
       },
       "control_plan": {
         "name": "Plan"

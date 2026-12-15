@@ -14,6 +14,7 @@ from .test_setup_paired import PAIRED
 
 QUEUE = "test_entry_id_submit_queue_depth"
 RECON = "test_entry_id_last_reconciliation"
+SYNC = "test_entry_id_sync_now"
 OTHER_QUEUE = "other_entry_submit_queue_depth"
 OTHER_RECON = "other_entry_last_reconciliation"
 
@@ -30,7 +31,7 @@ class _Registry(FakeEntityRegistry):
 
 def _registry() -> _Registry:
     reg = _Registry()
-    for uid in (QUEUE, RECON, OTHER_QUEUE, OTHER_RECON, "test_entry_id_control_plan", "test_entry_id_forecast_today"):
+    for uid in (QUEUE, RECON, SYNC, OTHER_QUEUE, OTHER_RECON, "test_entry_id_control_plan", "test_entry_id_forecast_today"):
         reg.entities[uid] = SimpleNamespace(entity_id=f"sensor.{uid}", unique_id=uid)
     return reg
 
@@ -47,7 +48,7 @@ async def test_telemetry_carries_production_removes_both(monkeypatch):
     hass, entry, ok = await run_setup(monkeypatch.setattr, data=PAIRED,
                                       options={"pv_energy_entity": "sensor.pv_e"}, entity_registry=reg)
     assert ok
-    assert _removed(reg) == {f"sensor.{QUEUE}", f"sensor.{RECON}"}
+    assert _removed(reg) == {f"sensor.{QUEUE}", f"sensor.{RECON}", f"sensor.{SYNC}"}
 
 
 @pytest.mark.asyncio
@@ -59,7 +60,7 @@ async def test_tracker_without_energy_entity_removes_only_reconciliation(monkeyp
                                       options={"pv_power_entity": "sensor.pv_p"}, entity_registry=reg)
     assert ok
     assert hass.data["volcast"][entry.entry_id]["tracker"] is not None
-    assert _removed(reg) == {f"sensor.{RECON}"}
+    assert _removed(reg) == {f"sensor.{RECON}", f"sensor.{SYNC}"}
 
 
 @pytest.mark.asyncio
@@ -81,7 +82,7 @@ async def test_other_entities_and_other_config_entry_untouched(monkeypatch):
     await run_setup(monkeypatch.setattr, data=PAIRED, entity_registry=reg)
     left = {e.unique_id for e in reg.entities.values()}
     assert {OTHER_QUEUE, OTHER_RECON, "test_entry_id_control_plan", "test_entry_id_forecast_today"} <= left
-    assert QUEUE not in left and RECON not in left
+    assert QUEUE not in left and RECON not in left and SYNC not in left
 
 
 @pytest.mark.asyncio
@@ -89,4 +90,13 @@ async def test_forecast_only_without_mapping_removes_both(monkeypatch):
     reg = _registry()
     hass, entry, ok = await run_setup(monkeypatch.setattr, entity_registry=reg)
     assert ok
-    assert _removed(reg) == {f"sensor.{QUEUE}", f"sensor.{RECON}"}
+    assert _removed(reg) == {f"sensor.{QUEUE}", f"sensor.{RECON}", f"sensor.{SYNC}"}
+
+
+@pytest.mark.asyncio
+async def test_sync_button_kept_while_reconciler_runs(monkeypatch):
+    _patch_issues(monkeypatch)
+    _paired(monkeypatch, carries=False)
+    reg = _registry()
+    await run_setup(monkeypatch.setattr, data=PAIRED, options={"pv_energy_entity": "sensor.pv_e"}, entity_registry=reg)
+    assert SYNC in {e.unique_id for e in reg.entities.values()}

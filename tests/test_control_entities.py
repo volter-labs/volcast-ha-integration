@@ -9,6 +9,7 @@ from custom_components.volcast.control_entities import (VolcastControlStatusSens
                                                         plan_slots_for_card, plan_summary_text)
 
 NOW = datetime(2026, 9, 23, 10, 30, tzinfo=timezone.utc)
+EARLY = datetime(2026, 9, 23, 0, 10, tzinfo=timezone.utc)
 
 
 def raw_plan(n=48):
@@ -24,12 +25,13 @@ def raw_plan(n=48):
 
 def test_plan_slots_for_card_fields_order_and_size():
     out = plan_slots_for_card(raw_plan(), NOW)
-    assert len(out) == 48 and out[0]["from"] < out[1]["from"]
-    assert out[10] | {} == out[10] and out[10]["now"] is True and out[10]["plan_mode"] == "SELF_CONSUME"
+    # Zakończone sloty (24 h wstecz z serwera) nie trafiają na kartę: zostaje bieżący i przyszłe.
+    assert len(out) == 38 and out[0]["from"] < out[1]["from"]
+    assert out[0]["now"] is True and out[0]["plan_mode"] == "SELF_CONSUME"
     assert set(out[0]) == {"from", "to", "action", "charge_source", "discharge_purpose", "power_w", "soc_target",
                            "price", "buy_price", "sell_price", "export_allowed", "export_limit_w", "plan_mode", "import_kwh",
                            "export_kwh", "display_kind", "now"}
-    assert out[0]["from"] == "2026-09-23T00:00:00Z"
+    assert out[0]["from"] == "2026-09-23T10:00:00Z"
     # Limit 16 KB atrybutów dotyczy rejestratora; `slots` jest z niego wyłączone, więc rozmiar nie jest ograniczony.
     assert "slots" in VolcastPlanSensor._unrecorded_attributes
     assert out[0]["buy_price"] == 0.933 and out[0]["sell_price"] == 0.664
@@ -39,7 +41,7 @@ def test_slot_buy_and_sell_price_come_from_server_fields_and_price_stays():
     raw = raw_plan(2)
     for r in raw["slots"]:
         r.update({"price_pln_kwh": 0.664, "buy_price_kwh": 0.933, "sell_price_kwh": 0.664})
-    out = plan_slots_for_card(raw, NOW)
+    out = plan_slots_for_card(raw, EARLY)
     assert out[0]["buy_price"] == 0.933 and out[0]["sell_price"] == 0.664 and out[0]["price"] == 0.664
 
 
@@ -48,7 +50,7 @@ def test_slot_prices_absent_or_null_give_none():
     for r in raw["slots"]:
         r["buy_price_kwh"] = None
         r["sell_price_kwh"] = "x"
-    out = plan_slots_for_card(raw, NOW)
+    out = plan_slots_for_card(raw, EARLY)
     assert all(o["buy_price"] is None and o["sell_price"] is None for o in out)
     assert out[0]["price"] == 0.61
 
@@ -73,7 +75,7 @@ def test_plan_sensor_unique_id_and_attributes():
     assert s._attr_unique_id == "e1_control_plan"
     a = s.extra_state_attributes
     assert a["entities"] == {"soc": "sensor.soc", "pv": None, "grid": None, "battery": None, "load": "sensor.load"}
-    assert a["account_consent"] is False and a["battery_capacity_kwh"] == 10.2 and len(a["slots"]) == 48
+    assert a["account_consent"] is False and a["battery_capacity_kwh"] == 10.2 and len(a["slots"]) == 38
     assert {"slots", "entities", "tou_preview"} <= s._unrecorded_attributes
     assert s.native_value == "no_plan"
 
@@ -705,3 +707,14 @@ def test_plan_sensor_exposes_account_price_currency_for_the_card():
     assert VolcastPlanSensor(entry, rt).extra_state_attributes["currency"] == "EUR"
     rt.fetcher = SimpleNamespace(prices=None)
     assert VolcastPlanSensor(entry, rt).extra_state_attributes["currency"] is None
+
+
+def test_finished_slots_are_hidden_from_card_but_current_and_boundary_kept():
+    out = plan_slots_for_card(raw_plan(), NOW)
+    assert all(o["to"] > "2026-09-23T10:30:00Z" for o in out)
+    on_boundary = plan_slots_for_card(raw_plan(), datetime(2026, 9, 23, 11, 0, tzinfo=timezone.utc))
+    assert on_boundary[0]["from"] == "2026-09-23T11:00:00Z"
+
+
+def test_all_slots_finished_gives_empty():
+    assert plan_slots_for_card(raw_plan(2), NOW) == []

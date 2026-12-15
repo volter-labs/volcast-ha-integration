@@ -82,21 +82,25 @@ def _async_remove_orphaned_diagnostics(
 ) -> None:
     """Usuń z rejestru encji diagnostyczne, których źródło (tracker, reconciler) nie powstało.
 
-    Wpisy z wcześniejszych konfiguracji zostawały jako „niedostępne". Tylko dwa unique_id tego
-    wpisu; gdy tracker lub reconciler wróci, platforma `sensor` tworzy encję od nowa.
+    Wpisy z wcześniejszych konfiguracji zostawały jako „niedostępne". Tylko trzy unique_id tego
+    wpisu (dwa sensory i przycisk „sync now"); gdy tracker lub reconciler wróci, platforma tworzy
+    encję od nowa.
     """
     orphaned = []
     if not tracker_present:
         orphaned.append(f"{entry.entry_id}_submit_queue_depth")
     if not reconciler_present:
         orphaned.append(f"{entry.entry_id}_last_reconciliation")
-    if not orphaned:
+    # Przycisk ręcznej synchronizacji powstaje tylko z reconcilerem (platforma `button`).
+    orphaned_buttons = [] if reconciler_present else [f"{entry.entry_id}_sync_now"]
+    if not orphaned and not orphaned_buttons:
         return
     registry = er.async_get(hass)
-    for unique_id in orphaned:
-        entity_id = registry.async_get_entity_id("sensor", DOMAIN, unique_id)
-        if entity_id:
-            registry.async_remove(entity_id)
+    for platform, ids in (("sensor", orphaned), ("button", orphaned_buttons)):
+        for unique_id in ids:
+            entity_id = registry.async_get_entity_id(platform, DOMAIN, unique_id)
+            if entity_id:
+                registry.async_remove(entity_id)
 
 
 async def _async_forward_platforms(hass: HomeAssistant, entry: ConfigEntry, platforms: list) -> None:

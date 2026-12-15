@@ -25,7 +25,8 @@ def test_sensor_pending_then_summary():
     s = VolcastDiscoverySensor(runner, "e1")
     assert s.native_value == "pending"
     runner.report = dict(REPORT)
-    assert s.native_value.startswith("No inverter integration found")
+    assert s.native_value == "no_inverter"
+    assert s.extra_state_attributes["summary"].startswith("No inverter integration found")
     assert len(json.dumps(s.extra_state_attributes)) <= 4096
 
 
@@ -43,7 +44,7 @@ def test_sensor_identity_and_recorder_exclusions():
     assert s._attr_should_poll is False
     assert s._unrecorded_attributes == frozenset({
         "inverters", "price_platforms", "max_history_days", "loggers", "errors",
-        "schema", "generated_at", "truncated"})
+        "schema", "generated_at", "truncated", "summary"})
     # ta sama karta urządzenia co encje prognozy
     assert s._attr_device_info["identifiers"] == {(DOMAIN, "e1")}
 
@@ -106,3 +107,24 @@ def test_sensor_attributes_bounded_for_adversarial_report():
     s = VolcastDiscoverySensor(SimpleNamespace(report=report), "e1")
     assert len(json.dumps(s.extra_state_attributes).encode()) <= 4096
     assert set(s.extra_state_attributes) <= s._unrecorded_attributes
+
+
+def test_state_is_translatable_enum_code():
+    from homeassistant.components.sensor import SensorDeviceClass
+    s = VolcastDiscoverySensor(SimpleNamespace(report=None), "e1")
+    assert s._attr_device_class is SensorDeviceClass.ENUM
+    assert s._attr_options == ["pending", "found", "no_inverter", "failed"]
+    inv = {"domain": "goodwe", "devices": [{"model": "GW10K"}], "entities": [1, 2]}
+    for report, code in (({**REPORT, "inverters": [inv]}, "found"),
+                         ({**REPORT, "errors": ["timeout"]}, "failed"),
+                         ({**REPORT, "errors": ["runner:x"]}, "failed"),
+                         (dict(REPORT), "no_inverter")):
+        s._runner.report = report
+        assert s.native_value == code and code in s._attr_options
+
+
+def test_details_move_to_attributes():
+    inv = {"domain": "goodwe", "devices": [{"model": "GW10K"}], "entities": [1, 2]}
+    s = VolcastDiscoverySensor(SimpleNamespace(report={**REPORT, "inverters": [inv]}), "e1")
+    assert s.native_value == "found"
+    assert "goodwe (GW10K): 2 entities" in s.extra_state_attributes["summary"]
