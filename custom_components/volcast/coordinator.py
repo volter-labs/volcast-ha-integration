@@ -474,7 +474,7 @@ def _parse_response(raw: dict[str, Any], hass: HomeAssistant) -> VolcastData:
         production_source_detail=attrs.get("production_source_detail"),
         attribution=_attribution(raw.get("attribution")),
         # kubełki mogą mieć samples: null — przekazujemy bez ingerencji
-        calibration=attrs.get("calibration"),
+        calibration=cal if isinstance(cal := attrs.get("calibration"), dict) else None,
         actual_so_far_kwh=_kwh(attrs.get("actual_so_far_kwh")),
         actual_hourly=_actual_hourly(attrs.get("actual_hourly")),
         remaining_kwh=_kwh(attrs.get("remaining_kwh")),

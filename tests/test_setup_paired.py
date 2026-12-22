@@ -698,6 +698,22 @@ def test_forecast_only_entry_still_fails_setup_on_first_refresh(monkeypatch):
     assert calls == ["first_refresh"] and hass.config_entries.forwarded == []
 
 
+def test_forecast_card_is_registered_before_the_first_refresh(monkeypatch):
+    """Start HA bez internetu: wpis czeka na ponowienie, a karta dodana do dashboardu musi się już wczytać."""
+    import custom_components.volcast as integ
+
+    calls = []
+
+    async def register_card(_hass, _version, name):
+        calls.append(name)
+        return "url"
+    monkeypatch.setattr(integ, "async_register_card", register_card)
+    with pytest.raises(NotReady):
+        asyncio.run(_setup(monkeypatch, _control_hass(), _failing_coordinator(OSError("x"), calls),
+                           data={"api_key": API_KEY}, options={}))
+    assert calls == [integ.FORECAST_CARD, "first_refresh"]
+
+
 def test_paired_entry_with_working_forecast_uses_non_raising_refresh(monkeypatch):
     from .setup_harness import FakeCoordinator
     calls = []

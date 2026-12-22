@@ -638,3 +638,10 @@ def test_unusable_measured_hours_are_absent_not_empty(value):
     raw = _make_api_response(forecast=[])
     raw["attributes"]["actual_hourly"] = value
     assert _parse_response(raw, FakeHass()).actual_hourly is None
+
+
+@pytest.mark.parametrize("value", ["x", ["x"], 1])
+def test_malformed_calibration_is_ignored(value):
+    raw = _make_api_response(forecast=[])
+    raw["attributes"]["calibration"] = value
+    assert _parse_response(raw, FakeHass()).calibration is None

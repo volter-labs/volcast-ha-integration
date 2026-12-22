@@ -74,8 +74,8 @@ async def async_register_card(hass, version: str | None, name: str = PLAN_CARD) 
             elif action == "update" and ident and hasattr(resources, "async_update_item"):
                 await resources.async_update_item(ident, {"res_type": "module", "url": url})
             elif action != "none" and not hasattr(resources, "async_create_item"):
-                # Tryb YAML: nic tu nie dopiszemy programowo.
-                _LOGGER.info("Dashboard is in YAML mode; add %s as a Lovelace resource manually", url)
+                # Zasoby w YAML: nic tu nie dopiszemy, a kartę i tak wczytuje moduł dodany wyżej.
+                _LOGGER.debug("Dashboard resources are in YAML mode; %s is loaded as a frontend module only", url)
     except Exception:  # noqa: BLE001 — zasób jest wygodą, nie warunkiem karty
         _LOGGER.debug("Volcast card %s: resource registration skipped", name, exc_info=True)
 

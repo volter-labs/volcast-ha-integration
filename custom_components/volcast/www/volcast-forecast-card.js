@@ -186,8 +186,9 @@ function znacznik(st, prognoza, teraz) {
   if (teraz - Date.parse(a.generated_at) > NIEAKTUALNA_PO_MS || (zegar && zegar.slice(0, 10) > prognoza.date)) {
     return { klucz: 'stale', ok: false };
   }
+  if (!zegar) return null;                       // bez godzin prognozy nie znamy czasu instalacji ani wieku pomiaru
   const o = a.last_production_hour;
-  const wiek = o && zegar ? Date.parse(zegar + 'Z') - Date.parse(o.date + 'T' + dwie(o.hour) + ':00:00Z') : NaN;
+  const wiek = o ? Date.parse(zegar + 'Z') - Date.parse(o.date + 'T' + dwie(o.hour) + ':00:00Z') : NaN;
   return wiek <= KALIBRACJA_MS ? { klucz: 'cal_on', ok: true } : { klucz: 'cal_waiting', ok: false };
 }
 
