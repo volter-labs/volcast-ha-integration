@@ -118,6 +118,31 @@ class TestExistingAttributesRegression:
         assert attrs["cloud_cover_pct"] == 25.0
 
     @patch("custom_components.volcast.sensor.datetime")
+    def test_production_of_today_is_exposed_only_when_the_server_sends_it(self, mock_dt):
+        mock_dt.now.return_value = datetime(2026, 3, 20, 12, 0, tzinfo=TZ)
+        mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+        data = make_sample_data()
+        attrs = _make_sensor(VolcastEnergyTodaySensor, data).extra_state_attributes
+        assert not {"actual_so_far_kwh", "actual_hourly"} & set(attrs)
+
+        data.actual_so_far_kwh, data.actual_hourly = 0.0, [{"hour": 8, "kwh": 1.9}]
+        sensor = _make_sensor(VolcastEnergyTodaySensor, data)
+        attrs = sensor.extra_state_attributes
+        assert attrs["actual_so_far_kwh"] == 0.0 and attrs["actual_hourly"] == [{"hour": 8, "kwh": 1.9}]
+        assert "actual_hourly" in sensor._unrecorded_attributes
+
+    def test_api_status_exposes_production_source_and_last_calibrated_hour(self):
+        data = make_sample_data()
+        attrs = _make_sensor(VolcastApiStatusSensor, data).extra_state_attributes
+        assert attrs["production_source"] is None and attrs["last_production_hour"] is None
+
+        last = {"date": "2026-03-20", "hour": 11}
+        data.production_source, data.calibration = "ha_plugin", {"last_hour": last}
+        attrs = _make_sensor(VolcastApiStatusSensor, data).extra_state_attributes
+        assert attrs["production_source"] == "ha_plugin" and attrs["last_production_hour"] == last
+
+    @patch("custom_components.volcast.sensor.datetime")
     def test_energy_today_native_value_unchanged(self, mock_dt):
         mock_dt.now.return_value = datetime(2026, 3, 20, 12, 0, tzinfo=TZ)
         mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)

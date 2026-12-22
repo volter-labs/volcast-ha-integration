@@ -31,8 +31,10 @@ from .const import (
     SERVICE_SYNC_PRODUCTION,
 )
 from .coordinator import VolcastCoordinator
+from .frontend import async_register_card
 from .production import VolcastProductionTracker
 from .reconciler import DailyReconciler
+from .version import async_integration_version
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -91,6 +93,13 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Volcast from a config entry."""
+    # Przed pierwszym odświeżeniem: przy starcie HA bez internetu wpis czeka na ponowienie, a karta już dodana
+    # do dashboardu ma pokazać brak prognozy, nie błąd „nieznany element". Karta nigdy nie psuje setupu.
+    try:
+        await async_register_card(hass, await async_integration_version(hass))
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Volcast forecast card could not be registered (%s)", type(err).__name__)
+
     api_key = entry.data[CONF_API_KEY]
     api_url = entry.data.get(CONF_API_URL, DEFAULT_API_URL)
     update_interval = entry.options.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
