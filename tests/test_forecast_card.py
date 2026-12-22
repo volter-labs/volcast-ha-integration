@@ -343,3 +343,10 @@ def test_card_redraws_only_when_its_own_data_change():
                 "c.hass=h;wyn.push(n);c.hass=zmien({'light.x':{state:'on'}});wyn.push(n);"
                 "c.hass=zmien({'sensor.dzis':{state:'5',attributes:{}}});wyn.push(n);return wyn})()")
     assert count == [1, 1, 2]
+
+
+def test_without_hourly_forecast_there_is_no_calibration_badge():
+    """Bez godzin prognozy nie da się policzyć wieku pomiaru, więc karta nie twierdzi, że czeka na produkcję."""
+    html = _html(_hass(today=_today(detailedHourly=[])))
+    assert "Czeka na produkcję" not in html and "Kalibracja włączona" not in html
+    assert _tiles(html)["Jutro"].startswith("29")

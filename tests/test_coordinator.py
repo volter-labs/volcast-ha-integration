@@ -505,3 +505,10 @@ def test_parse_response_reads_production_source_and_calibration():
     data = _parse_response(raw, FakeHass())
     assert (data.production_source, data.production_source_detail) == ("telemetry", "cloud:x")
     assert data.calibration["last_hour"] == last and data.actual_so_far_kwh == 1.9
+
+
+@pytest.mark.parametrize("value", ["x", ["x"], 1])
+def test_malformed_calibration_is_ignored(value):
+    raw = _make_api_response(forecast=[])
+    raw["attributes"]["calibration"] = value
+    assert _parse_response(raw, FakeHass()).calibration is None
