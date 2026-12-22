@@ -260,8 +260,8 @@ async def test_amber_general_and_feed_in_actions(hass: HomeAssistant):
     await _refresh_and_flush(sender)
     assert sorted(c["channel_type"] for c in calls) == ["feed_in", "general"]
     prices = cloud.sent[0]["prices"]
-    assert prices["currency"] == "AUD" and len(prices["intervals"]) == 48
-    assert prices["intervals"][0]["minutes"] == 30 and prices["intervals"][0]["startAt"] == "2026-10-31T09:00:00Z"
+    assert prices["currency"] == "AUD" and len(prices["intervals"]) == 48 * 6
+    assert prices["intervals"][0]["minutes"] == 5 and prices["intervals"][0]["startAt"] == "2026-10-31T09:00:00Z"
     assert prices["intervals"][0]["buy"] == 0.3 and prices["intervals"][0]["sell"] == 0.15
 
 

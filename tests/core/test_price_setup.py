@@ -197,6 +197,33 @@ def test_amber_forecast_without_current_interval_is_usable(minutes, after):
     assert check_series(enrich_attributes("amberelectric", _amber(24, minutes, now)), None, WAW, now).status == "ok"
 
 
+def test_amber_entity_with_five_minute_head_and_half_hour_tail_is_usable():
+    # Encja prognozy niesie te same przedziały co akcja: najbliższe po 5 min, dalsze po 30 min.
+    now = NOW + timedelta(minutes=17)
+    head = _amber(1, 5, now)
+    head["forecasts"] = head["forecasts"][:8]                                            # do pełnej godziny
+    joint = datetime.fromisoformat(head["forecasts"][-1]["end_time"])
+    head["forecasts"] += _amber(24, 30, joint - timedelta(minutes=1))["forecasts"]
+    check = check_series(enrich_attributes("amberelectric", head), None, WAW, now)
+    assert (check.status, check.hours) == ("ok", 24)
+    # Bez wiedzy o integracji mieszany krok zostaje odrzucony: ogólny adapter niczego nie zgaduje.
+    assert check_series({**head, "currency": "AUD"}, None, WAW, now).status == "unusable"
+
+
+def test_amber_forecast_starting_after_the_next_half_hour_is_unusable():
+    attrs = _amber(24, 30, NOW + timedelta(minutes=30))
+    assert check_series(enrich_attributes("amberelectric", attrs), None, WAW, NOW).status == "unusable"
+
+
+def test_enrichment_leaves_other_platforms_and_the_source_attributes_untouched():
+    attrs = _amber(2)
+    before = [dict(row) for row in attrs["forecasts"]]
+    assert enrich_attributes("pstryk", attrs)["forecasts"] is attrs["forecasts"]
+    assert len(enrich_attributes("amberelectric", attrs)["forecasts"]) == 24
+    assert attrs["forecasts"] == before
+    assert enrich_attributes("amberelectric", {"forecasts": "x"})["forecasts"] == "x"
+
+
 def test_short_amber_forecast_is_short_not_unusable():
     short = check_series(enrich_attributes("amberelectric", _amber(3)), None, WAW, NOW)
     assert (short.status, short.hours) == ("short", 3)

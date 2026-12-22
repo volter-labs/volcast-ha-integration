@@ -450,8 +450,12 @@ class VolcastPlanCard extends HTMLElement {
    *  Bieżąca godzina zaczyna się od POMIARU, nie od projekcji — i to jest cała
    *  wartość tej krzywej: przy każdym odświeżeniu sama się koryguje, zamiast
    *  odjeżdżać od rzeczywistości razem z planem sprzed doby.
+   *
+   *  Slot ma WŁASNĄ długość: chmura scala sąsiednie godziny o tej samej nastawie,
+   *  a rynki planują też w kwadransach. Energia = moc × czas trwania. Z bieżącego
+   *  slotu liczy się tylko reszta, bo jego miniona część jest już w pomiarze.
    */
-  _prognozaSoc(slots, iTeraz, socTeraz, pojemnosc) {
+  _prognozaSoc(slots, iTeraz, socTeraz, pojemnosc, teraz) {
     const puste = slots.map(() => null);
     if (socTeraz == null || !(pojemnosc > 0)) return puste;
     // Plan bez zadanej mocy (poziom Plan): projekcja z samych zer to udawana płaska linia.
@@ -463,7 +467,9 @@ class VolcastPlanCard extends HTMLElement {
     for (let i = iTeraz; i < slots.length; i += 1) {
       // Znak z KIERUNKU, nie z kategorii: to fizyka baterii, a nie nazwa dla człowieka.
       const kier = AKCJE[slots[i].action] || AKCJE.idle;
-      const kwh = ((slots[i].power_w || 0) / 1000) * kier.znak;
+      const poczatek = Math.max(Date.parse(slots[i].from), i === iTeraz ? teraz : -Infinity);
+      const godziny = Math.max(0, (Date.parse(slots[i].to) - poczatek) / 3600000);
+      const kwh = ((slots[i].power_w || 0) / 1000) * godziny * kier.znak;
       const koniec = Math.max(0, Math.min(100, soc + (kwh / pojemnosc) * 100));
       out[i] = { od: soc, do: koniec };
       soc = koniec;
@@ -496,7 +502,7 @@ class VolcastPlanCard extends HTMLElement {
       Math.round(Math.sqrt(Math.abs(p || 0) / maks) * (WYS_SLUP - 8)));
 
     const yDlaSoc = (v) => WYS_SOC - (v / 100) * (WYS_SOC - 8) - 4;
-    const prog = this._prognozaSoc(slots, iTeraz, socTeraz, pojemnosc);
+    const prog = this._prognozaSoc(slots, iTeraz, socTeraz, pojemnosc, Date.now());
     const maSoc = prog.some(Boolean);
 
     let kolumny = '';

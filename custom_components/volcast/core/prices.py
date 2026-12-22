@@ -42,7 +42,7 @@ import re
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Mapping, Sequence
 
-from .price_integrations import SCALED_VALUES
+from .price_integrations import SCALED_VALUES, integration
 
 #: Rozdzielczości, które chmura przyjmuje w `PriceInterval.minutes`.
 DOZWOLONE_MINUTY: frozenset[int] = frozenset({5, 15, 30, 60})
@@ -64,6 +64,9 @@ MAX_MINUT_SERII_WPISOW = 60 * 24 * 3 + 60
 #: limit w minutach powyżej; wtyczka nie agreguje, więc 5-min zostaje 5-min.
 #: Ten sam limit chmura stosuje do CAŁEGO bloku 5-minutowego.
 MAX_WPISOW_5_MIN = 1200
+
+#: Atrybut dokładany przez `even_series`: długość (min) PIERWSZEGO wpisu źródła przed rozłożeniem.
+FIRST_ENTRY_MINUTES = "volcast_first_entry_minutes"
 
 #: Limit chmury dla całego bloku 15/30/60 min. Limity list wyżej sprawdzają każdą
 #: listę osobno (dziś, jutro), a chmura odrzuca blok ponad limit w całości — więc
@@ -469,6 +472,53 @@ def _z_wpisow(wpisy: Sequence[Any]) -> list[_Przedzial] | None:
     return [(po_chwili[c][0], po_chwili[c][1], minuty) for c in chwile]
 
 
+def even_series(domain: str | None, attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """Atrybuty z serią w równym kroku, gdy integracja miesza długości przedziałów (rejestr: `split_series`)."""
+    out = dict(attrs)
+    integ = integration(domain)
+    if integ is not None and integ.split_series is not None:
+        klucz, krok = integ.split_series
+        rozlozone = _split_entries(out[klucz], krok) if isinstance(out.get(klucz), (list, tuple)) else None
+        if rozlozone is not None:
+            out[klucz], out[FIRST_ENTRY_MINUTES] = rozlozone
+    return out
+
+
+def _split_entries(entries: Sequence[Any], step_min: int) -> tuple[list[Any], int] | None:
+    """Wpisy o różnych długościach → (ta sama seria w jednym kroku `step_min`, długość pierwszego wpisu w min).
+
+    Cena wpisu obowiązuje w całym jego przedziale, więc rozłożenie na równe części niczego nie zgaduje.
+    Robimy to tylko dla serii pewnej: każdy wpis ma czytelny początek i koniec, długość jest wielokrotnością
+    kroku, następny zaczyna się tam, gdzie skończył się poprzedni, a wynik mieści się w limicie serii.
+    W każdym innym przypadku None: wpisy zostają bez zmian i ocenia je zwykła reguła spójności.
+    """
+    krok = timedelta(minutes=step_min)
+    wynik: list[Any] = []
+    poprzedni_koniec: datetime | None = None
+    pierwszy: timedelta | None = None
+    for wpis in entries:
+        if not isinstance(wpis, Mapping):
+            return None
+        klucz_startu = next((k for k in _KLUCZE_STARTU if k in wpis), None)
+        klucz_konca = next((k for k in _KLUCZE_KONCA if k in wpis), None)
+        if klucz_startu is None or klucz_konca is None:
+            return None
+        start = _do_minuty(_chwila(wpis[klucz_startu]))
+        koniec = _do_minuty(_chwila(wpis[klucz_konca]))
+        if start is None or koniec is None or koniec <= start or (koniec - start) % krok:
+            return None
+        if poprzedni_koniec is not None and start != poprzedni_koniec:
+            return None
+        poprzedni_koniec = koniec
+        pierwszy = pierwszy or koniec - start
+        for i in range((koniec - start) // krok):
+            if len(wynik) >= MAX_WPISOW_5_MIN:
+                return None
+            wynik.append({**wpis, klucz_startu: (start + krok * i).isoformat(),
+                          klucz_konca: (start + krok * (i + 1)).isoformat()})
+    return (wynik, int(pierwszy.total_seconds() // 60)) if pierwszy is not None else None
+
+
 def _z_innych_integracji(attrs: Mapping[str, Any]) -> list[_Przedzial] | None | bool:
     """Pierwszy znany klucz z listą wpisów. False = żaden nie występuje."""
     for klucze in _KLUCZE_LIST_WPISOW:
@@ -816,7 +866,7 @@ def has_usable_prices_now(
         return False
     chwila = (now or datetime.now(tz)).astimezone(timezone.utc)
     koniec_serii = series_end(przedzialy)
-    return (starts_by_next_interval(przedzialy, chwila) and chwila < koniec_serii
+    return (starts_by_next_interval(przedzialy, chwila, attrs_buy) and chwila < koniec_serii
             and koniec_serii >= chwila + timedelta(hours=6))
 
 
@@ -826,7 +876,8 @@ def series_end(intervals: Sequence[Mapping[str, Any]]) -> datetime:
     return ostatni + timedelta(minutes=intervals[-1]["minutes"])
 
 
-def starts_by_next_interval(intervals: Sequence[Mapping[str, Any]], now: datetime) -> bool:
+def starts_by_next_interval(intervals: Sequence[Mapping[str, Any]], now: datetime,
+                            attrs: Mapping[str, Any] | None = None) -> bool:
     """Czy seria obejmuje `now` albo zaczyna się najpóźniej jeden przedział po nim.
 
     Przyjmujemy serię, której pierwszy przedział zaczyna się nie później niż
@@ -839,9 +890,14 @@ def starts_by_next_interval(intervals: Sequence[Mapping[str, Any]], now: datetim
     przedziale doby lokalnej: zaczyna się od następnego przedziału, więc nie da
     się jej odróżnić od prognozy kroczącej. Seria zaczynająca się dalej niż
     jeden przedział po `now` nie jest gotowością na teraz.
+
+    Seria rozłożona na krótszy krok (`even_series`) zaczyna się od następnej granicy
+    siatki ŹRÓDŁA, więc „przedział” to wtedy pierwszy wpis przed rozłożeniem — jego
+    długość niosą atrybuty `attrs`.
     """
     pierwszy = datetime.fromisoformat(intervals[0]["startAt"].replace("Z", "+00:00"))
-    return pierwszy <= now.astimezone(timezone.utc) + timedelta(minutes=intervals[0]["minutes"])
+    krok = (attrs or {}).get(FIRST_ENTRY_MINUTES) or intervals[0]["minutes"]
+    return pierwszy <= now.astimezone(timezone.utc) + timedelta(minutes=krok)
 
 
 def fingerprint(intervals: Sequence[Mapping[str, Any]]) -> str:

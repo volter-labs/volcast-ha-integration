@@ -17,7 +17,7 @@ from typing import Any, Mapping, Sequence
 
 from .price_actions import OPTION_KEYS, InvalidPriceSource, parse_source
 from .price_integrations import OFFERED_PLATFORMS, SELL_WORDS, SIDE_TOKENS, FieldKind, FormField, Target, integration
-from .prices import (currency_from_attributes, has_usable_prices_now, intervals_from_attributes,
+from .prices import (currency_from_attributes, even_series, has_usable_prices_now, intervals_from_attributes,
                      starts_by_next_interval)
 
 #: Ogólny słownik ról w nazwach encji; słowa konkretnych integracji dochodzą z rejestru.
@@ -57,9 +57,10 @@ def enrich_attributes(platform: str | None, attrs: Mapping[str, Any] | None) -> 
 
     Ogólny adapter odmawia waluty dla symbolu wieloznacznego (np. `$`); integracja działająca w jednym
     kraju tej niejednoznaczności nie ma (rejestr: `symbol_currency`). Jawny atrybut `currency` zawsze
-    wygrywa. Inne platformy zostają bez zmian.
+    wygrywa. Seria integracji, która miesza długości przedziałów, dostaje równy krok (`even_series`).
+    Inne platformy zostają bez zmian.
     """
-    out = dict(attrs) if isinstance(attrs, Mapping) else {}
+    out = even_series(platform, attrs if isinstance(attrs, Mapping) else {})
     integ = integration(platform)
     unit = out.get("unit_of_measurement")
     if integ is None or (isinstance(out.get("currency"), str) and out["currency"].strip()) or not isinstance(unit, str):
@@ -258,7 +259,7 @@ def check_series(attrs: Mapping[str, Any] | None, fallback_currency: str | None,
     tomorrow = _covers_tomorrow(intervals, tz, now)
     if has_usable_prices_now(attrs, fallback_currency, tz, now):
         return SeriesCheck("ok", _hours_ahead(intervals, now), tomorrow)
-    if not starts_by_next_interval(intervals, now):
+    if not starts_by_next_interval(intervals, now, attrs):
         return SeriesCheck("unusable")      # seria zaczyna się dalej niż jeden przedział po teraz — nie obejmuje teraz
     hours = _hours_ahead(intervals, now)
     return SeriesCheck("short", hours, tomorrow) if hours > 0 else SeriesCheck("unusable")
