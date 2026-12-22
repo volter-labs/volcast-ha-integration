@@ -74,8 +74,12 @@ def _tiles(html):
             for k, v in re.findall(r'class="kafel"><span class="et">([^<]+)</span><b[^>]*>(.*?)</b>', html)}
 
 
-def _hours(today, now=NOW, tz="UTC"):
-    return {g["h"]: g for g in _js(f"godzinyDnia({json.dumps(today)},Date.parse('{now}'))", tz)}
+def _hours(today, now=NOW, tz="UTC", auto=True):
+    return {g["h"]: g for g in _js(f"godzinyDnia({json.dumps(today)},Date.parse('{now}'),{json.dumps(auto)})", tz)}
+
+
+def _kinds(today, kind, **kw):
+    return [h for h, g in _hours(today, **kw).items() if g["rodzaj"] == kind]
 
 
 # --- encje -------------------------------------------------------------------------------------------------------
@@ -103,10 +107,15 @@ def test_two_accounts_first_by_default_configured_one_wins_and_status_follows_th
 
 # --- godziny ------------------------------------------------------------------------------------------------------
 
+def _measured(*hours):
+    return _today(actual_hourly=[{"hour": h, "kwh": 2.0} for h in hours])
+
+
 @pytest.mark.parametrize("browser_tz", ["UTC", "America/Los_Angeles", "Pacific/Kiritimati"])
 def test_now_and_hour_labels_do_not_depend_on_the_browser_time_zone(browser_tz):
     g = _hours(_today(), tz=browser_tz)
-    assert (g[12]["miniona"], g[13]["miniona"]) == (True, False)
+    assert [h for h in g if g[h]["rodzaj"] == "pomiar"] == [8, 9, 10, 11, 12]
+    assert min(h for h in g if g[h]["rodzaj"] == "przed") == 13
     assert g[12]["prognoza"] == 4.4 and g[12]["pomiar"] == 2.0 and g[13]["pomiar"] is None
 
 
@@ -119,28 +128,39 @@ def test_production_line_and_bars_come_from_measured_hours_only():
 
 def test_measured_zero_is_a_reading_not_a_gap():
     g = _hours(_today(actual_hourly=[{"hour": h, "kwh": 0 if h == 10 else 2} for h in range(8, 13)]))
-    assert g[10]["pomiar"] == 0 and g[10]["brak"] is False
+    assert g[10]["pomiar"] == 0 and g[10]["rodzaj"] == "pomiar"
 
 
 def test_past_hour_without_a_reading_is_marked_as_missing():
-    g = _hours(_today(actual_hourly=[{"hour": h, "kwh": 2} for h in (8, 11, 12)]))
-    assert g[9]["brak"] and g[10]["brak"]
-    assert not any(g[h]["brak"] for h in (8, 11, 12, 13, 14))
-    assert not g[3]["brak"]                                 # noc: nikt nie czeka na pomiar
-    assert "Brak pomiaru" in _html(_hass(_today(actual_hourly=[{"hour": 8, "kwh": 2}])))
+    today = _measured(8, 11, 12)
+    assert _kinds(today, "brak") == [6, 7, 9, 10]           # noc bez znaku: nikt nie czeka na pomiar
+    html = _html(_hass(today))
+    assert html.count('class="slupek brak"') == 4 and html.count("Brak pomiaru") == 5      # 4 podpowiedzi i legenda
 
 
-def test_fresh_hours_are_not_reported_as_missing_yet():
-    g = _hours(_today(actual_hourly=[{"hour": h, "kwh": 2} for h in range(8, 10)]))
-    assert g[10]["brak"] and not g[11]["brak"] and not g[12]["brak"]
+def test_late_reading_is_still_expected_not_missing():
+    """Pomiar godziny przychodzi z opóźnieniem: dwie ostatnie godziny czekają, starsze to już brak."""
+    today = _measured(8, 9)
+    assert _kinds(today, "brak") == [6, 7, 10]
+    assert _kinds(today, "przed")[:3] == [11, 12, 13]
+    # godzina pominięta PRZED ostatnim pomiarem już nie przyjdzie
+    assert 11 in _kinds(_measured(8, 9, 10, 12), "brak")
 
 
-def test_no_readings_at_all_leaves_the_forecast_without_gap_marks():
+def test_automatic_source_without_any_reading_today_shows_gaps():
     today = _today()
     del today["actual_hourly"], today["actual_so_far_kwh"]
-    html = _html(_hass(today, _status(production_source="none", last_production_hour=None)))
+    assert _kinds(today, "brak", auto=True) == [6, 7, 8, 9, 10]
+    assert 'class="slupek brak"' in _html(_hass(today))
+
+
+@pytest.mark.parametrize("source", ["none", "manual", None])
+def test_account_without_automatic_production_has_no_gap_marks(source):
+    today = _today()
+    del today["actual_hourly"], today["actual_so_far_kwh"]
+    html = _html(_hass(today, _status(production_source=source, last_production_hour=None)))
     assert 'class="slupek prod"' not in html and 'class="slupek brak"' not in html
-    assert "Produkcja" not in html and "<path" in html
+    assert html.count('class="slupek plan"') == 6 and "<path" in html
     assert _tiles(html)["Zrobione"] == "—"
 
 
@@ -151,7 +171,7 @@ def test_malformed_attributes_never_break_the_card():
     bad["detailedHourly"] += [None, {"period_start": "nonsens", "energy_kwh": 1}]
     html = _html(_hass(bad, _status(last_production_hour="x", generated_at=None)))
     assert "NaN" not in html and "undefined" not in html
-    assert _tiles(html) == {"Dziś": "28,2 kWh", "Zrobione": "—", "Szczyt": "—", "Jutro": "—"}
+    assert _tiles(html) == {"Dziś": "1,0 kWh", "Zrobione": "—", "Szczyt": "—", "Jutro": "—"}
 
 
 # --- kafle i dni ------------------------------------------------------------------------------------------------------
@@ -162,8 +182,26 @@ def test_tiles():
     assert _tiles(_html(_hass(language="en")))["Tomorrow"] == "29.2 kWh"
 
 
-def test_unavailable_state_is_a_dash_not_zero():
-    assert _tiles(_html(_hass(state="unavailable")))["Dziś"] == "—"
+def test_unavailable_entity_is_not_shown_as_zero():
+    """HA zdejmuje atrybuty niedostępnej encji."""
+    hass = _hass(state="unavailable")
+    hass["states"]["sensor.dzis"]["attributes"] = {}
+    html = _html(hass)
+    assert "Brak prognozy" in html and "kafel" not in html
+
+
+@pytest.mark.parametrize("change,text", [
+    (lambda t: [e.update(energy_kwh=0) for e in t["detailedHourly"]], "Dziś bez produkcji"),
+    (lambda t: t.update(detailedHourly=[]), "Brak prognozy"),
+])
+def test_day_without_a_chart_keeps_tiles_next_days_and_footer(change, text):
+    today = _today(actual_hourly=[], actual_so_far_kwh=0.0)
+    today["forecast"][0]["energy_kwh"] = 0
+    change(today)
+    html = _html(_hass(today, _status(last_production_hour={"date": "2026-12-21", "hour": 15})))
+    assert text in html and "<svg" not in html and "NaN" not in html
+    assert _tiles(html)["Dziś"] == "0,0 kWh" and _tiles(html)["Zrobione"] == "0,0 kWh"
+    assert html.count('class="dzien"') == 6 and "stopka" in html
 
 
 @pytest.mark.parametrize("browser_tz", ["America/Los_Angeles", "Pacific/Kiritimati"])
@@ -187,20 +225,40 @@ def test_after_midnight_yesterdays_state_is_called_out_of_date():
                                              "2026-12-23T00:20:00+10:00")
 
 
-def test_production_of_the_previous_day_is_not_shown_as_today():
-    """Stan zapisany po północy z odpowiedzi sprzed północy: `date` jest nowe, a uzysk wczorajszy."""
+def test_state_written_after_midnight_from_an_older_response_shows_nothing_from_yesterday():
+    """Nieudane odświeżenie po północy: `date` jest nowe, a stan encji i uzysk są jeszcze wczorajsze."""
     today = _today(forecast=[{"date": f"2026-12-{21 + i}", "energy_kwh": 20 + i} for i in range(7)])
-    html = _html(_hass(today))
+    html = _html(_hass(today, state="3.0"))
     assert 'class="slupek prod"' not in html
-    assert _tiles(html)["Zrobione"] == "—" and _tiles(html)["Jutro"] == "22,0 kWh"
+    assert _tiles(html) == {"Dziś": "21,0 kWh", "Zrobione": "—", "Szczyt": "4,4 kW", "Jutro": "22,0 kWh"}
+
+
+@pytest.mark.parametrize("day,first,last,now,stale", [
+    ("2026-10-25", "+02:00", "+01:00", "2026-10-25T23:30:00+01:00", False),     # cofnięcie zegara
+    ("2026-10-25", "+02:00", "+01:00", "2026-10-25T00:30:00+02:00", False),
+    ("2026-10-25", "+02:00", "+01:00", "2026-10-26T00:10:00+01:00", True),
+    ("2026-03-29", "+01:00", "+02:00", "2026-03-29T23:30:00+02:00", False),     # przesunięcie do przodu
+    ("2026-03-29", "+01:00", "+02:00", "2026-03-30T00:10:00+02:00", True),
+])
+def test_midnight_on_clock_change_days(day, first, last, now, stale):
+    today = _today(date=day, forecast=[{"date": day, "energy_kwh": 5}])
+    today["detailedHourly"] = [{"period_start": f"{day}T{h:02d}:00:00{first if h < 3 else last}", "energy_kwh": FC.get(h, 0)}
+                               for h in range(24)]
+    html = _html(_hass(today, _status(generated_at=now)), now)
+    assert ("Prognoza nieaktualna" in html) is stale
+
+
+def test_missing_hours_do_not_make_the_forecast_out_of_date():
+    now = "2026-12-22T23:50:00-05:00"
+    assert "nieaktualna" not in _html(_hass(_today(detailedHourly=[]), _status(generated_at=now)), now)
 
 
 # --- znacznik i stopka -----------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("api,status,label", [
     ("Active", {}, "Kalibracja włączona"),
-    ("Active", {"last_production_hour": {"date": "2026-12-20", "hour": 15}}, "Kalibracja włączona"),
-    ("Active", {"last_production_hour": {"date": "2026-12-19", "hour": 15}}, "Czeka na produkcję"),
+    ("Active", {"last_production_hour": {"date": "2026-12-20", "hour": 14}}, "Kalibracja włączona"),     # 47 h 20 min
+    ("Active", {"last_production_hour": {"date": "2026-12-20", "hour": 13}}, "Czeka na produkcję"),      # 48 h 20 min
     ("Active", {"last_production_hour": None}, "Czeka na produkcję"),
     ("Active", {"generated_at": "2026-12-21T12:00:00+00:00"}, "Prognoza nieaktualna"),
     ("Premium required", {}, "Wymaga Premium"),
@@ -224,6 +282,7 @@ def test_badge_is_hidden_when_status_entity_is_missing():
     ({"production_source": "telemetry", "production_source_detail": "cloud:x"}, "Produkcja z chmury falownika"),
     ({"production_source": "manual"}, "Produkcja wpisywana ręcznie"),
     ({"last_production_hour": {"date": "2026-12-21", "hour": 17}}, "<b>pon. do 18:00</b>"),
+    ({"last_production_hour": {"date": "2026-12-15", "hour": 17}}, "<b>15.12 do 18:00</b>"),
 ])
 def test_footer(status, text):
     assert text in _html(_hass(status=_status(**status)))
@@ -237,23 +296,21 @@ def test_footer_is_hidden_for_unknown_source(source):
 # --- puste stany, bezpieczeństwo, tłumaczenia ----------------------------------------------------------------------
 
 def test_empty_states():
-    assert "Nie znaleziono prognozy Volcast" in _html({"language": "pl"})
-    empty = {"date": D, "detailedHourly": [], "forecast": []}
-    html = _html(_hass(empty, api="Premium required"))
-    assert "Brak prognozy" in html and "Wymaga Premium" in html and "NaN" not in html
-    dark = _today()
-    for e in dark["detailedHourly"]:
-        e["energy_kwh"] = 0
-    dark["actual_hourly"] = []
-    assert "Brak prognozy" in _html(_hass(dark))
+    html = _html({"language": "pl"})
+    assert "Nie znaleziono prognozy Volcast" in html and "<code>entity: sensor.…</code>" in html
+    html = _html(_hass({"date": D, "detailedHourly": [], "forecast": []}, api="Premium required"))
+    assert "Brak prognozy" in html and "Wymaga Premium" in html and "kafel" not in html
 
 
-def test_values_from_attributes_never_reach_html_as_markup():
+def test_text_from_configuration_and_attributes_never_becomes_markup():
     evil = "<img src=x onerror=alert(1)>"
+    html = _html({"language": "pl"}, config={"entity": evil})
+    assert "<img" not in html and "&lt;img" in html
+    # atrybuty odrzucają już filtry liczb i dat
     today = _today(peak_power_kw=evil, forecast=[{"date": D, "energy_kwh": 1}, {"date": "2026-12-23" + evil, "energy_kwh": 2}])
     today["detailedHourly"][9]["period_start"] = f"{D}T09:00:00+10:00{evil}"
     status = _status(production_source=evil, last_production_hour={"date": evil, "hour": evil})
-    html = _html(_hass(today, status, api=evil), config={"entity": "sensor.dzis"})
+    html = _html(_hass(today, status, api=evil))
     assert "<img" not in html and "Invalid Date" not in html
 
 

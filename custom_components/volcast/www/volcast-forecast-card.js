@@ -32,11 +32,12 @@ const I18N = {
   pl: {
     title: 'Prognoza na dziś',
     today: 'Dziś', done: 'Zrobione', peak: 'Szczyt', tomorrow: 'Jutro',
-    production: 'Produkcja', forecast: 'Prognoza', ahead: 'Przed nami', gap: 'Brak pomiaru',
+    production: 'Produkcja', forecast: 'Prognoza', ahead: 'Oczekiwane', gap: 'Brak pomiaru',
     next_days: 'Następne dni',
     cal_on: 'Kalibracja włączona', cal_waiting: 'Czeka na produkcję',
     premium: 'Wymaga Premium', offline: 'Brak połączenia', stale: 'Prognoza nieaktualna',
-    no_forecast: 'Brak prognozy', no_entity: 'Nie znaleziono prognozy Volcast',
+    no_forecast: 'Brak prognozy', dark_day: 'Dziś bez produkcji',
+    no_entity: 'Nie znaleziono prognozy Volcast', set_entity: 'Wskaż ją w konfiguracji karty:',
     source_ha: 'Produkcja z Home Assistant', source_cloud: 'Produkcja z chmury falownika',
     source_manual: 'Produkcja wpisywana ręcznie', until: 'do',
     card_description: 'Dzisiejsza prognoza na tle produkcji i kolejne dni.',
@@ -44,11 +45,12 @@ const I18N = {
   en: {
     title: 'Today\u2019s forecast',
     today: 'Today', done: 'Produced', peak: 'Peak', tomorrow: 'Tomorrow',
-    production: 'Production', forecast: 'Forecast', ahead: 'Still ahead', gap: 'No reading',
+    production: 'Production', forecast: 'Forecast', ahead: 'Expected', gap: 'No reading',
     next_days: 'Next days',
     cal_on: 'Calibration on', cal_waiting: 'Waiting for production',
     premium: 'Premium required', offline: 'No connection', stale: 'Forecast out of date',
-    no_forecast: 'No forecast', no_entity: 'Volcast forecast not found',
+    no_forecast: 'No forecast', dark_day: 'No production expected today',
+    no_entity: 'Volcast forecast not found', set_entity: 'Set it in the card configuration:',
     source_ha: 'Production from Home Assistant', source_cloud: 'Production from the inverter cloud',
     source_manual: 'Production entered by hand', until: 'until',
     card_description: 'Today\u2019s solar forecast against real production, plus the next days.',
@@ -56,11 +58,12 @@ const I18N = {
   de: {
     title: 'Prognose für heute',
     today: 'Heute', done: 'Erzeugt', peak: 'Spitze', tomorrow: 'Morgen',
-    production: 'Erzeugung', forecast: 'Prognose', ahead: 'Noch offen', gap: 'Keine Messung',
+    production: 'Erzeugung', forecast: 'Prognose', ahead: 'Erwartet', gap: 'Keine Messung',
     next_days: 'Nächste Tage',
     cal_on: 'Kalibrierung aktiv', cal_waiting: 'Wartet auf Erzeugung',
     premium: 'Premium erforderlich', offline: 'Keine Verbindung', stale: 'Prognose veraltet',
-    no_forecast: 'Keine Prognose', no_entity: 'Volcast-Prognose nicht gefunden',
+    no_forecast: 'Keine Prognose', dark_day: 'Heute keine Erzeugung erwartet',
+    no_entity: 'Volcast-Prognose nicht gefunden', set_entity: 'In der Kartenkonfiguration angeben:',
     source_ha: 'Erzeugung aus Home Assistant', source_cloud: 'Erzeugung aus der Wechselrichter-Cloud',
     source_manual: 'Erzeugung von Hand eingetragen', until: 'bis',
     card_description: 'Heutige Prognose im Vergleich zur Erzeugung und die nächsten Tage.',
@@ -84,18 +87,20 @@ const liczba = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 
+const dwie = (h) => String(h).padStart(2, '0');
 const lista = (v) => (Array.isArray(v) ? v.filter((e) => e && typeof e === 'object') : []);
 
 const GODZINA_MS = 3600 * 1000;
 const DOBA_MS = 24 * GODZINA_MS;
 /** Serwer przelicza prognozę kilka razy na dobę; po tylu godzinach coś jest nie tak. */
 const NIEAKTUALNA_PO_MS = 12 * GODZINA_MS;
-/** Kalibracja „działa”, gdy ostatnia zapisana godzina jest z dziś, wczoraj albo przedwczoraj. */
-const KALIBRACJA_DNI = 2;
-/** Pomiar godziny przychodzi z opóźnieniem — młodszych braków nie oznaczamy. */
+/** Kalibracja „działa”, gdy ostatnia zapisana godzina zaczęła się nie dawniej niż tyle temu. */
+const KALIBRACJA_MS = 48 * GODZINA_MS;
+/** Pomiar godziny przychodzi z opóźnieniem — tak młodą godzinę bez pomiaru pokazujemy jeszcze jako oczekiwaną. */
 const OPOZNIENIE_GODZIN = 2;
-/** Brak pomiaru oznaczamy tylko tam, gdzie spodziewamy się realnej produkcji (część szczytu dnia). */
-const PROG_BRAKU = 0.1;
+/** O świcie i zmierzchu produkcja bywa zerowa i nikt jej nie zgłasza, więc brak pomiaru oznaczamy na wykresie
+ *  dopiero od tej części szczytu dnia. */
+const PROG_BRAKU = 0.05;
 
 /** Encje karty: prognoza na dziś i stan konta z tego samego urządzenia (wpisu integracji).
  *  Kilka kont = pierwsze alfabetycznie albo to wskazane w konfiguracji (`entity`). */
@@ -109,45 +114,45 @@ function znajdzEncje(hass, wskazana) {
   return { dzis, stan };
 }
 
-/** Data w strefie instalacji dla danej chwili — z przesunięcia zapisanego w `period_start`. */
-function dataInstalacji(a, teraz) {
-  const pierwsza = lista(a.detailedHourly)[0];
-  const m = /([+-])(\d\d):(\d\d)$/.exec(pierwsza ? String(pierwsza.period_start) : '');
-  const minuty = m ? (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) : 0;
-  return new Date(teraz + minuty * 60000).toISOString().slice(0, 10);
+/** Chwila `teraz` jako zegar ścienny instalacji (ISO bez strefy) albo null bez godzin w atrybutach.
+ *  Przesunięcie z OSTATNIEJ godziny doby: w dniu zmiany czasu pierwsza ma jeszcze stare. */
+function czasInstalacji(a, teraz) {
+  const godziny = lista(a.detailedHourly);
+  const m = /([+-])(\d\d):(\d\d)$/.exec(godziny.length ? String(godziny[godziny.length - 1].period_start) : '');
+  if (!m) return null;
+  const minuty = (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3]));
+  return new Date(teraz + minuty * 60000).toISOString().slice(0, 19);
 }
 
 /** Czy uzysk w atrybutach dotyczy dnia z `date`. Serwer liczy go dla pierwszego dnia prognozy, a `date` ustala HA
  *  przy zapisie stanu — po północy bez łączności uzysk byłby z wczoraj. */
 const uzyskZDzis = (a) => (lista(a.forecast)[0] || {}).date === a.date;
 
-/** Godziny doby z prognozą, pomiarem i położeniem względem „teraz”.
+/** Godziny doby z prognozą, pomiarem i rodzajem: `pomiar`, `brak` (powinien być, a go nie ma), `przed` (oczekiwana)
+ *  albo `puste`. `auto` = produkcja konta przychodzi sama, więc brak pomiaru jest czymś, o czym warto powiedzieć.
  *
  *  „Teraz” porównujemy jako chwilę (`period_start` ma przesunięcie strefy instalacji), a podpis godziny
  *  bierzemy z zapisu, więc strefa przeglądarki nie ma wpływu na kartę. */
-function godzinyDnia(a, teraz) {
+function godzinyDnia(a, teraz, auto) {
   const zmierzone = new Map(lista(uzyskZDzis(a) ? a.actual_hourly : null)
     .map((e) => [liczba(e.hour), liczba(e.kwh)])
     .filter(([h, v]) => h !== null && v !== null));
+  const ostatniPomiar = Math.max(-1, ...zmierzone.keys());
+  const czekamy = auto || zmierzone.size > 0;
   const godziny = lista(a.detailedHourly).map((e) => {
     const start = Date.parse(e.period_start);
     const h = Number(String(e.period_start).slice(11, 13));
     if (Number.isNaN(start) || Number.isNaN(h)) return null;
-    const prognoza = liczba(e.energy_kwh);
-    return {
-      h,
-      prognoza: prognoza === null ? 0 : Math.max(0, prognoza),
-      pomiar: zmierzone.has(h) ? Math.max(0, zmierzone.get(h)) : null,
-      miniona: start + GODZINA_MS <= teraz,
-      wiek: Math.floor((teraz - start) / GODZINA_MS),
-    };
+    const pomiar = zmierzone.has(h) ? Math.max(0, zmierzone.get(h)) : null;
+    const wiek = Math.floor((teraz - start) / GODZINA_MS);          // 0 = godzina w toku, ujemny = przyszłość
+    const spozniona = czekamy && wiek <= OPOZNIENIE_GODZIN && h > ostatniPomiar;
+    let rodzaj = czekamy ? 'brak' : 'puste';
+    if (pomiar !== null) rodzaj = 'pomiar';
+    else if (wiek <= 0 || spozniona) rodzaj = 'przed';
+    return { h, prognoza: Math.max(0, liczba(e.energy_kwh) || 0), pomiar, rodzaj };
   }).filter(Boolean);
-  // Bez ani jednego pomiaru (ręczne wpisy, poranek) nie ma czego oznaczać jako brak.
   const prog = PROG_BRAKU * Math.max(0, ...godziny.map((g) => g.prognoza));
-  for (const g of godziny) {
-    g.brak = zmierzone.size > 0 && g.miniona && g.pomiar === null
-      && g.wiek > OPOZNIENIE_GODZIN && g.prognoza > prog;
-  }
+  for (const g of godziny) if (g.rodzaj === 'brak' && g.prognoza <= prog) g.rodzaj = 'puste';
   return godziny;
 }
 
@@ -176,13 +181,14 @@ function znacznik(st, prognoza, teraz) {
   if (st.state === 'Premium required') return { klucz: 'premium', ok: false };
   if (st.state !== 'Active') return { klucz: 'offline', ok: false };
   const a = st.attributes || {};
+  const zegar = czasInstalacji(prognoza, teraz);
   // Druga połowa warunku: minęła północ, a encja wciąż opisuje wczorajszy dzień.
-  if (teraz - Date.parse(a.generated_at) > NIEAKTUALNA_PO_MS || dataInstalacji(prognoza, teraz) > prognoza.date) {
+  if (teraz - Date.parse(a.generated_at) > NIEAKTUALNA_PO_MS || (zegar && zegar.slice(0, 10) > prognoza.date)) {
     return { klucz: 'stale', ok: false };
   }
-  const ostatnia = a.last_production_hour;
-  const dni = ostatnia ? dniMiedzy(ostatnia.date, prognoza.date) : NaN;
-  return dni <= KALIBRACJA_DNI ? { klucz: 'cal_on', ok: true } : { klucz: 'cal_waiting', ok: false };
+  const o = a.last_production_hour;
+  const wiek = o && zegar ? Date.parse(zegar + 'Z') - Date.parse(o.date + 'T' + dwie(o.hour) + ':00:00Z') : NaN;
+  return wiek <= KALIBRACJA_MS ? { klucz: 'cal_on', ok: true } : { klucz: 'cal_waiting', ok: false };
 }
 
 /** Skąd przychodzi produkcja (`production_source` z serwera); nieznane źródło = brak podpisu. */
@@ -209,8 +215,6 @@ function krzywa(punkty, dol) {
   }
   return d;
 }
-
-const dwie = (h) => String(h).padStart(2, '0');
 
 class VolcastForecastCard extends HTMLElement {
   static getStubConfig() {
@@ -257,18 +261,25 @@ class VolcastForecastCard extends HTMLElement {
     const stany = (this._hass && this._hass.states) || {};
     const encje = znajdzEncje(this._hass, this._config.entity);
     const st = stany[encje.dzis];
-    if (!st) return this._naglowek(null) + '<div class="pusto">' + esc(this._t('no_entity')) + '</div>';
-
+    if (!st) {
+      return this._naglowek(null) + '<div class="pusto">' + esc(this._t('no_entity')) + '<br>'
+        + esc(this._t('set_entity')) + ' <code>entity: ' + esc(this._config.entity || 'sensor.…') + '</code></div>';
+    }
     const a = st.attributes || {};
     const stan = stany[encje.stan];
     const stanAtr = (stan && stan.attributes) || {};
-    const pokazane = zakres(godzinyDnia(a, teraz));
     const naglowek = this._naglowek(znacznik(stan, a, teraz));
-    if (!pokazane.length) return naglowek + '<div class="pusto">' + esc(this._t('no_forecast')) + '</div>';
-
+    const suma = lista(a.forecast).find((d) => d.date === a.date);
     const dni = nastepneDni(a);
-    return naglowek + this._kafle(st, a, dni) + this._wykres(pokazane) + this._legenda(pokazane)
-      + this._dni(dni) + this._stopka(stanAtr, a.date);
+    if (!suma && !dni.length) return naglowek + '<div class="pusto">' + esc(this._t('no_forecast')) + '</div>';
+
+    const auto = ['ha_plugin', 'telemetry'].includes(stanAtr.production_source);
+    const godziny = godzinyDnia(a, teraz, auto);
+    const pokazane = zakres(godziny);
+    // Dzień bez słońca to też prognoza: kafle, kolejne dni i stopka zostają, znika tylko wykres.
+    const wykres = pokazane.length ? this._wykres(pokazane) + this._legenda(pokazane)
+      : '<div class="pusto">' + esc(this._t(godziny.length ? 'dark_day' : 'no_forecast')) + '</div>';
+    return naglowek + this._kafle(suma, a, dni) + wykres + this._dni(dni) + this._stopka(stanAtr, a.date);
   }
 
   _naglowek(z) {
@@ -278,13 +289,15 @@ class VolcastForecastCard extends HTMLElement {
       + '</div>';
   }
 
-  _kafle(st, a, dni) {
+  /** Suma dnia z listy dni, nie ze stanu encji: stan liczy się przy odebraniu odpowiedzi, więc po północy
+   *  bez łączności byłby wczorajszy. */
+  _kafle(suma, a, dni) {
     const jutro = dni.find((d) => dniMiedzy(a.date, d.data) === 1);
     const kafel = (klucz, v, jedn, kolor) => '<div class="kafel"><span class="et">' + esc(this._t(klucz)) + '</span>'
       + '<b style="color:' + (v === null ? PALETA.textMuted : kolor) + '">' + this._n(v, 1)
       + (v === null ? '' : '<i>' + jedn + '</i>') + '</b></div>';
     return '<div class="kafle">'
-      + kafel('today', liczba(st.state), 'kWh', PALETA.primaryBright)
+      + kafel('today', suma ? liczba(suma.energy_kwh) : null, 'kWh', PALETA.primaryBright)
       + kafel('done', uzyskZDzis(a) ? liczba(a.actual_so_far_kwh) : null, 'kWh', PALETA.amber)
       + kafel('peak', liczba(a.peak_power_kw), 'kW', PALETA.violet)
       + kafel('tomorrow', jutro ? jutro.kwh : null, 'kWh', PALETA.sky)
@@ -301,20 +314,20 @@ class VolcastForecastCard extends HTMLElement {
         dwie(g.h) + ':00–' + dwie((g.h + 1) % 24) + ':00',
         this._t('forecast') + ' ' + this._n(g.prognoza, 2) + ' kWh',
         g.pomiar !== null ? this._t('production') + ' ' + this._n(g.pomiar, 2) + ' kWh' : null,
-        g.brak ? this._t('gap') : null,
+        g.rodzaj === 'brak' ? this._t('gap') : null,
       ].filter(Boolean).join(' · ');
       let slupek = '';
-      if (g.pomiar !== null) slupek = '<i class="slupek prod" style="height:' + proc(g.pomiar) + '%"></i>';
-      else if (g.brak) slupek = '<i class="slupek brak"></i>';
-      else if (!g.miniona) slupek = '<i class="slupek plan" style="height:' + proc(g.prognoza) + '%"></i>';
+      if (g.rodzaj === 'pomiar') slupek = '<i class="slupek prod" style="height:' + proc(g.pomiar) + '%"></i>';
+      else if (g.rodzaj === 'przed') slupek = '<i class="slupek plan" style="height:' + proc(g.prognoza) + '%"></i>';
+      else if (g.rodzaj === 'brak') slupek = '<i class="slupek brak"></i>';
       return '<div class="kol' + (g.h % 3 === 0 ? ' siatka' : '') + '" title="'
         + esc(opis) + '">' + slupek + '</div>';
     }).join('');
 
     const punkty = godziny.map((g, i) => [(i + 0.5) * 10, 100 - g.prognoza / maks * 100]);
-    const pierwszaDalej = godziny.findIndex((g) => !g.miniona);
-    const przed = pierwszaDalej < 0 ? '' : '<span class="przed' + (pierwszaDalej > 0 ? ' teraz' : '')
-      + '" style="left:' + (pierwszaDalej / n * 100).toFixed(2) + '%"></span>';
+    const granica = godziny.findIndex((g) => g.rodzaj === 'przed');
+    const przed = granica < 0 ? '' : '<span class="przed' + (granica > 0 ? ' teraz' : '')
+      + '" style="left:' + (granica / n * 100).toFixed(2) + '%"></span>';
     const kolumnySiatki = 'style="grid-template-columns:repeat(' + n + ',1fr)"';
     return '<div class="plotno">' + przed + '<div class="kolumny" ' + kolumnySiatki + '>' + kolumny + '</div>'
       + '<svg viewBox="0 0 ' + n * 10 + ' 100" preserveAspectRatio="none" aria-hidden="true"><path d="'
@@ -325,18 +338,18 @@ class VolcastForecastCard extends HTMLElement {
   }
 
   _legenda(godziny) {
+    const jest = (rodzaj) => godziny.some((g) => g.rodzaj === rodzaj);
     const poz = (klasa, klucz) => '<span><i class="' + klasa + '"></i>' + esc(this._t(klucz)) + '</span>';
     return '<div class="legenda">'
-      + (godziny.some((g) => g.pomiar !== null) ? poz('prod', 'production') : '')
+      + (jest('pomiar') ? poz('prod', 'production') : '')
       + poz('linia', 'forecast')
-      + (godziny.some((g) => !g.miniona) ? poz('plan', 'ahead') : '')
-      + (godziny.some((g) => g.brak) ? poz('brak', 'gap') : '') + '</div>';
+      + (jest('przed') ? poz('plan', 'ahead') : '')
+      + (jest('brak') ? poz('brak', 'gap') : '') + '</div>';
   }
 
   /** Nazwa dnia z samej daty: liczona w UTC, żeby strefa przeglądarki nie przesunęła jej o dobę. */
-  _dzien(data) {
-    return new Date(data + 'T00:00:00Z').toLocaleDateString(LOKALE[jezyk(this._hass)],
-      { weekday: 'short', timeZone: 'UTC' });
+  _dzien(data, format = { weekday: 'short' }) {
+    return new Date(data + 'T00:00:00Z').toLocaleDateString(LOKALE[jezyk(this._hass)], { ...format, timeZone: 'UTC' });
   }
 
   _dni(dni) {
@@ -353,8 +366,13 @@ class VolcastForecastCard extends HTMLElement {
     if (!klucz) return '';
     const o = a.last_production_hour;
     const h = o ? liczba(o.hour) : null;
-    const kiedy = h === null || !(dniMiedzy(o.date, dzis) >= 0) ? ''
-      : (o.date === dzis ? '' : this._dzien(o.date) + ' ') + this._t('until') + ' ' + dwie(h + 1) + ':00';
+    const dni = o ? dniMiedzy(o.date, dzis) : NaN;
+    let kiedy = '';
+    if (h !== null && dni >= 0) {
+      // Sama nazwa dnia wystarcza do tygodnia wstecz; starszą godzinę opisuje data.
+      const dzien = dni === 0 ? '' : this._dzien(o.date, dni < 7 ? undefined : { day: 'numeric', month: 'numeric' }) + ' ';
+      kiedy = dzien + this._t('until') + ' ' + dwie(h + 1) + ':00';
+    }
     return '<div class="stopka"><span>' + esc(this._t(klucz)) + '</span>'
       + (kiedy ? '<b>' + esc(kiedy) + '</b>' : '') + '</div>';
   }
@@ -418,7 +436,7 @@ const STYL = '<style>'
   + '.stopka{margin-top:14px;padding-top:12px;border-top:1px solid ' + PALETA.border + ';display:flex;flex-wrap:wrap;'
   + 'gap:2px 14px;justify-content:space-between;font-size:12px;color:' + PALETA.textSecondary + '}'
   + '.stopka b{color:' + PALETA.textPrimary + ';font-weight:600}'
-  + '.pusto{padding:26px 0;text-align:center;color:' + PALETA.textMuted + ';font-size:14px}'
+  + '.pusto{padding:26px 0;text-align:center;color:' + PALETA.textMuted + ';font-size:14px;line-height:1.6}'
   + '</style>';
 
 // Plik ładuje się i jako moduł frontendu, i jako zasób dashboardu — druga kopia nie może rzucić wyjątkiem.
