@@ -276,9 +276,11 @@ def test_amber_general_and_feed_in_pair_as_buy_and_sell():
     sell, _ = attributes_from_responses(feed, amber_response(start, sign=0.5), None, today=TODAY, tz=SYD)
     out = _intervals(buy, sell, tz=SYD)
     assert last == date(2026, 11, 1)                                  # prognoza sięga jutra
-    assert out[0]["currency"] == "AUD" and out[0]["minutes"] == 30 and len(out) == 48
+    assert out[0]["currency"] == "AUD" and out[0]["minutes"] == 5 and len(out) == 48 * 6
     assert out[0]["startAt"] == "2026-10-31T03:00:00Z"               # sekunda jittera ścięta
     assert out[0]["buy"] == 0.2 and out[0]["sell"] == 0.1
+    # cena półgodziny obowiązuje w każdej jej pięciominutówce, zmienia się dopiero z następną
+    assert {iv["buy"] for iv in out[:6]} == {0.2} and out[6]["buy"] == pytest.approx(0.201)
 
 
 def test_amber_five_minute_forecasts():
@@ -288,6 +290,84 @@ def test_amber_five_minute_forecasts():
     attrs, _ = attributes_from_responses(gen, amber_response(start, count=288, minutes=5), None, today=TODAY, tz=SYD)
     out = _intervals(attrs, tz=SYD)
     assert len(out) == 288 and {iv["minutes"] for iv in out} == {5}
+
+
+def _amber_source(channel="general"):
+    return parse_source({"action": "amberelectric.get_forecasts",
+                         "data": {"config_entry_id": "a1", "channel_type": channel}})
+
+
+def _amber_mixed(start_local: datetime, fives: int, halves: int, sign=1.0):
+    """Prognoza umowy rozliczanej co 5 min: najbliższe przedziały po 5 min, dalsze po 30 min."""
+    near = amber_response(start_local, count=fives, minutes=5, sign=sign)["forecasts"]
+    far = amber_response(start_local + timedelta(minutes=5 * fives), count=halves, minutes=30, sign=sign)["forecasts"]
+    return {"forecasts": near + far}
+
+
+def test_amber_five_minute_head_with_half_hour_tail_is_one_continuous_series():
+    start = datetime(2026, 10, 31, 14, 20, tzinfo=SYD)
+    buy, _ = attributes_from_responses(_amber_source(), _amber_mixed(start, 8, 40), None, today=TODAY, tz=SYD)
+    sell, _ = attributes_from_responses(_amber_source("feed_in"), _amber_mixed(start, 8, 40, sign=-0.5), None,
+                                        today=TODAY, tz=SYD)
+    out = _intervals(buy, sell, tz=SYD)
+    assert len(out) == 8 + 40 * 6 and {iv["minutes"] for iv in out} == {5}
+    starts = [datetime.fromisoformat(iv["startAt"].replace("Z", "+00:00")) for iv in out]
+    assert all(b - a == timedelta(minutes=5) for a, b in zip(starts, starts[1:]))
+    assert out[7]["buy"] == pytest.approx(0.207)                      # ostatnia pięciominutówka
+    assert {iv["buy"] for iv in out[8:14]} == {0.2}                    # pierwsza półgodzina ogona
+    assert all(iv["sell"] == pytest.approx(-0.5 * iv["buy"]) for iv in out)
+
+
+def test_amber_grid_does_not_depend_on_the_moment_of_the_refresh():
+    # Raz odpowiedź ma same półgodziny, raz głowę 5-min: krok wysyłanej serii musi być ten sam,
+    # inaczej chmura dostaje w jednym kwadransie wiersze o dwóch długościach.
+    start = datetime(2026, 10, 31, 14, 0, tzinfo=SYD)
+    for response in (amber_response(start, count=37), _amber_mixed(start, 6, 36), _amber_mixed(start, 12, 35)):
+        attrs, _ = attributes_from_responses(_amber_source(), response, None, today=TODAY, tz=SYD)
+        assert {iv["minutes"] for iv in _intervals(attrs, tz=SYD)} == {5}
+
+
+@pytest.mark.parametrize("shift_min", [-10, 10])                      # zakładka, dziura
+def test_amber_gap_or_overlap_between_head_and_tail_gives_empty(shift_min):
+    start = datetime(2026, 10, 31, 14, 20, tzinfo=SYD)
+    near = amber_response(start, count=8, minutes=5)["forecasts"]
+    far = amber_response(start + timedelta(minutes=40 + shift_min), count=10, minutes=30)["forecasts"]
+    attrs, _ = attributes_from_responses(_amber_source(), {"forecasts": near + far}, None, today=TODAY, tz=SYD)
+    assert _intervals(attrs, tz=SYD) == []
+
+
+def test_amber_unreadable_entry_gives_empty():
+    start = datetime(2026, 10, 31, 14, 0, tzinfo=SYD)
+    for bad in ({"end_time": None}, {"end_time": "2026-10-31T14:07:00+11:00"}, {"per_kwh": "x"}):
+        response = amber_response(start, count=10)
+        response["forecasts"][0].update(bad)
+        attrs, _ = attributes_from_responses(_amber_source(), response, None, today=TODAY, tz=SYD)
+        assert _intervals(attrs, tz=SYD) == []
+
+
+def test_amber_order_and_repeated_entries_do_not_change_the_grid():
+    # Ogólny adapter sam porządkuje wpisy i bierze pierwszy z powtórzonych — rozkładanie robi to samo,
+    # inaczej taka lista poszłaby do chmury w kroku 30 min.
+    start = datetime(2026, 10, 31, 14, 0, tzinfo=SYD)
+    rows = amber_response(start, count=48)["forecasts"]
+    expected, _ = attributes_from_responses(_amber_source(), {"forecasts": rows}, None, today=TODAY, tz=SYD)
+    for mixed_up in (rows[:1] + rows, rows[::-1], rows + [{**rows[0], "per_kwh": 9.0}]):
+        attrs, _ = attributes_from_responses(_amber_source(), {"forecasts": mixed_up}, None, today=TODAY, tz=SYD)
+        assert _intervals(attrs, tz=SYD) == _intervals(expected, tz=SYD)
+        assert attrs["volcast_first_entry_minutes"] == 30
+
+
+def test_amber_forecast_over_the_five_minute_limit_is_not_split_and_gives_empty():
+    # Po rozłożeniu obowiązuje limit serii 5-minutowej (1200 wpisów); dłuższa lista zostaje bez zmian i odpada
+    # na limicie półgodzin, a absurdalnie długi wpis nie rozpisuje się na miliony części.
+    start = datetime(2026, 10, 31, 14, 0, tzinfo=SYD)
+    attrs, _ = attributes_from_responses(_amber_source(), amber_response(start, count=288), None,
+                                         today=TODAY, tz=SYD)
+    assert len(attrs["forecasts"]) == 288 and _intervals(attrs, tz=SYD) == []
+    endless = amber_response(start, count=2)
+    endless["forecasts"][1]["end_time"] = "2036-10-31T14:00:00+11:00"
+    attrs, _ = attributes_from_responses(_amber_source(), endless, None, today=TODAY, tz=SYD)
+    assert len(attrs["forecasts"]) == 2 and _intervals(attrs, tz=SYD) == []
 
 
 def test_inconsistent_series_gives_empty_never_partial():

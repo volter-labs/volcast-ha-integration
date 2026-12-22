@@ -155,6 +155,9 @@ class PriceIntegration:
     #: (początek jednostki, waluta): jednostka zaczyna się symbolem, którego ogólny adapter nie
     #: rozstrzyga (np. `$`), a dla tej integracji jest jednoznaczny. Atrybut `currency` wygrywa.
     symbol_currency: tuple[tuple[str, str], ...] = ()
+    #: (klucz listy, krok w min): integracja miesza długości przedziałów w jednej liście, więc jej wpisy
+    #: rozkładamy na równy krok (`prices.even_series`) — w encjach i w odpowiedziach akcji tak samo.
+    split_series: tuple[str, int] | None = None
     #: Ceny zagnieżdżone we wpisach serii (gdy wpis nie ma zwykłego klucza ceny).
     scaled_values: tuple[ScaledInteger, ...] = ()
     #: Akcje z odpowiedzią, które umiemy zamienić na ceny.
@@ -181,6 +184,9 @@ INTEGRATIONS: tuple[PriceIntegration, ...] = (
     # Amber (rdzeń HA, tylko Australia). Prognoza krocząca kanału (general / controlled_load / feed_in)
     # w $/kWh; feed_in w odpowiedzi jest już dodatni = zarabiasz. Cena zmienia się co 5 min, więc
     # odświeżamy częściej. Kanał controlled_load to osobny obwód (np. bojler), nie cena domu.
+    # Umowa rozliczana co 5 min dostaje najbliższe przedziały po 5 min, a dalsze po 30 min. Serię wysyłamy
+    # ZAWSZE w kroku 5 min, także gdy odpowiedź ma akurat same półgodziny: krok zależny od chwili odświeżenia
+    # zostawiłby w chmurze wiersze o dwóch długościach w jednym kwadransie, a taką dobę chmura odrzuca.
     PriceIntegration(
         domain="amberelectric",
         excluded_tokens=("controlled_load",),
@@ -190,6 +196,7 @@ INTEGRATIONS: tuple[PriceIntegration, ...] = (
         symbol_currency=(("$", "AUD"),),
         actions=(PriceAction(_AMBER_FORECASTS, required=("config_entry_id", "channel_type"), dates=Dates.ROLLING,
                              response_key="forecasts", list_key="forecasts", currency="AUD", refresh_s=30 * 60),),
+        split_series=("forecasts", 5),
         buy=SourceSide(_AMBER_FORECASTS, entry_key="config_entry_id", data=(("channel_type", "general"),)),
         sell=SourceSide(_AMBER_FORECASTS, entry_key="config_entry_id", data=(("channel_type", "feed_in"),)),
     ),

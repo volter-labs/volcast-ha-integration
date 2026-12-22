@@ -47,6 +47,7 @@ from datetime import date, datetime, timedelta, tzinfo
 from typing import Any, Awaitable, Callable, Mapping
 
 from .price_integrations import ACTIONS, Dates, PriceAction, ResponseShape
+from .prices import even_series
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -287,7 +288,7 @@ def attributes_from_responses(
             if len(entries) > MAX_RESPONSE_ENTRIES:
                 raise InvalidPriceResponse("too long")
 
-    attrs: dict[str, Any] = {spec.list_key: entries}
+    attrs = even_series(spec.name.partition(".")[0], {spec.list_key: entries})
     if source.currency is not None:
         attrs["currency"] = source.currency
         if source.unit is not None:

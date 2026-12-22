@@ -1,1 +1,4 @@
 pytest-homeassistant-custom-component==0.13.366
+# Wersja, której wymaga powyższy Home Assistant (package_constraints.txt). Bez przypięcia pip bierze najnowszą,
+# a habluetooth 10 usunęło funkcję, którą podmieniają fixture zestawu.
+habluetooth==6.26.11

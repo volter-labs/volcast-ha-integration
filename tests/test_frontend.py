@@ -153,6 +153,54 @@ def test_card_slot_price_falls_back_to_action_price_without_explicit_prices():
     assert _card_js(f"cenaSlotu({json.dumps(only_sell)})") == {"cena": 0.07, "strona": None}
 
 
+def _soc_line(slots, now_iso, soc, capacity):
+    return _card_js("VolcastPlanCard.prototype._prognozaSoc.call({}," + json.dumps(slots)
+                    + f",0,{soc},{capacity},Date.parse({json.dumps(now_iso)}))")
+
+
+def _discharge(start, end, power_w):
+    return {"from": start, "to": end, "action": "discharge", "power_w": power_w}
+
+
+def test_card_soc_forecast_uses_the_length_of_each_slot():
+    # Chmura scala sąsiednie godziny o tej samej nastawie: slot 3-godzinny zużywa trzy razy tyle co godzinny.
+    slots = [_discharge("2026-01-10T19:00:00Z", "2026-01-10T22:00:00Z", 1000),
+             _discharge("2026-01-10T22:00:00Z", "2026-01-10T22:30:00Z", 1000),
+             {"from": "2026-01-10T22:30:00Z", "to": "2026-01-11T05:00:00Z", "action": "idle", "power_w": None}]
+    line = _soc_line(slots, "2026-01-10T19:00:00Z", 80, 10)
+    assert [round(p["do"], 6) for p in line] == [50, 45, 45]
+
+
+def test_card_soc_forecast_counts_only_the_rest_of_the_current_slot():
+    # SoC startuje od pomiaru „teraz”, więc miniona część bieżącego slotu jest już w tym pomiarze.
+    slots = [_discharge("2026-01-10T17:00:00Z", "2026-01-10T18:00:00Z", 1200),
+             _discharge("2026-01-10T18:00:00Z", "2026-01-10T19:00:00Z", 1000)]
+    line = _soc_line(slots, "2026-01-10T17:45:00Z", 60, 10)
+    assert [round(p["do"], 6) for p in line] == [57, 47]
+
+
+def test_card_soc_forecast_clamps_every_slot_to_the_present():
+    # Znacznik bieżącego slotu pochodzi z chwili zapisu sensora; karta otwarta później ma już zaczęty następny.
+    slots = [_discharge("2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z", 1000),
+             _discharge("2026-01-10T11:00:00Z", "2026-01-10T12:00:00Z", 1000)]
+    line = _soc_line(slots, "2026-01-10T11:30:00Z", 80, 10)
+    assert [round(p["do"], 6) for p in line] == [80, 75]
+
+
+def test_card_soc_forecast_survives_a_slot_without_its_end():
+    slots = [_discharge("2026-01-10T10:00:00Z", None, 1000),
+             _discharge("2026-01-10T11:00:00Z", "2026-01-10T12:00:00Z", 1000)]
+    line = _soc_line(slots, "2026-01-10T10:00:00Z", 80, 10)
+    assert [round(p["do"], 6) for p in line] == [80, 70]
+
+
+def test_card_soc_forecast_keeps_limits_and_charging_sign():
+    slots = [{"from": "2026-01-10T10:00:00Z", "to": "2026-01-10T13:00:00Z", "action": "charge", "power_w": 5000},
+             _discharge("2026-01-10T13:00:00Z", "2026-01-10T19:00:00Z", 5000)]
+    line = _soc_line(slots, "2026-01-10T10:00:00Z", 40, 10)
+    assert [round(p["do"], 6) for p in line] == [100, 0]
+
+
 def test_card_price_unit_uses_account_currency():
     assert _card_js("jednostkaCeny('EUR','zł/kWh')") == "EUR/kWh"
     assert _card_js("jednostkaCeny('PLN','zł/kWh')") == "zł/kWh"     # polski zapis PLN bez zmian

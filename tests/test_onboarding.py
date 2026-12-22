@@ -513,6 +513,22 @@ def test_platform_currency_is_set_when_series_does_not_state_it():
     assert entry.options["price_currency"] == "GBP"
 
 
+def test_configured_entity_is_judged_with_the_knowledge_about_its_integration():
+    # Prognoza Ambera miesza przedziały 5 i 30 min; wysyłka cen zna platformę encji, więc onboarding też musi.
+    start = NOW + timedelta(minutes=5)
+    rows = []
+    for minutes in [5] * 7 + [30] * 48:
+        end = start + timedelta(minutes=minutes)
+        rows.append({"start_time": start.isoformat(), "end_time": end.isoformat(), "per_kwh": 0.3})
+        start = end
+    eid = "sensor.home_general_forecast"
+    report = dict(REPORT, price_entities=[{"entity_id": eid, "platform": "amberelectric"}])
+    ob, client, _entry = make([PollResult("pending")], plan=OK_PLAN, report=report, options={"entity_price_buy": eid},
+                              prices={eid: {"unit_of_measurement": "$/kWh", "forecasts": rows}})
+    asyncio.run(ob.async_run())
+    assert last(client)["prices"]["state"] == "done" and last(client)["prices"]["detail"] == eid
+
+
 def test_unusable_price_entity_is_not_offered():
     # Encja ceny jest, ale jej atrybuty nie dają dziś pełnej serii — nie proponujemy jej.
     ob, client, entry = make([PollResult("consumed", choices={"price_source": "ha"})], plan=OK_PLAN,
