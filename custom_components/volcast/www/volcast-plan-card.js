@@ -452,8 +452,8 @@ class VolcastPlanCard extends HTMLElement {
    *  odjeżdżać od rzeczywistości razem z planem sprzed doby.
    *
    *  Slot ma WŁASNĄ długość: chmura scala sąsiednie godziny o tej samej nastawie,
-   *  a rynki planują też w kwadransach. Energia = moc × czas trwania. Z bieżącego
-   *  slotu liczy się tylko reszta, bo jego miniona część jest już w pomiarze.
+   *  a rynki planują też w kwadransach. Energia = moc × czas trwania. Liczy się
+   *  tylko to, co po `teraz`: miniona część jest już w pomiarze.
    */
   _prognozaSoc(slots, iTeraz, socTeraz, pojemnosc, teraz) {
     const puste = slots.map(() => null);
@@ -467,8 +467,8 @@ class VolcastPlanCard extends HTMLElement {
     for (let i = iTeraz; i < slots.length; i += 1) {
       // Znak z KIERUNKU, nie z kategorii: to fizyka baterii, a nie nazwa dla człowieka.
       const kier = AKCJE[slots[i].action] || AKCJE.idle;
-      const poczatek = Math.max(Date.parse(slots[i].from), i === iTeraz ? teraz : -Infinity);
-      const godziny = Math.max(0, (Date.parse(slots[i].to) - poczatek) / 3600000);
+      const poczatek = Math.max(Date.parse(slots[i].from), teraz);
+      const godziny = Math.max(0, (Date.parse(slots[i].to) - poczatek) / 3600000) || 0;
       const kwh = ((slots[i].power_w || 0) / 1000) * godziny * kier.znak;
       const koniec = Math.max(0, Math.min(100, soc + (kwh / pojemnosc) * 100));
       out[i] = { od: soc, do: koniec };

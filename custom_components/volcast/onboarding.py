@@ -367,11 +367,12 @@ class Onboarding:
         """Ta sama reguła co w opcjach (`entity_mode_ready`)."""
         return entity_mode_ready(getattr(rt, "choice", None), getattr(rt, "mapped", None) or {})
 
-    def _usable_price(self, entity_id: str | None, platform: str | None = None) -> bool:
+    def _usable_price(self, entity_id: str | None, platform: str | None = None, *, chosen: bool = False) -> bool:
+        """Czy encja daje teraz pełną serię. `chosen` = zapisana już w opcjach: wykluczenia rejestru jej nie dotyczą."""
         if not entity_id:
             return False
         st = self._hass.states.get(entity_id)
-        if st is None or is_excluded_entity(platform, entity_id):
+        if st is None or (not chosen and is_excluded_entity(platform, entity_id)):
             return False
         currency = (self._options().get(OPT_PRICE_CURRENCY) or "").strip().upper() or platform_currency(platform)
         try:
@@ -577,8 +578,10 @@ class Onboarding:
             else:
                 await self._set("prices", "error", NONE_FOUND)
             return
+        entities = [c for c in report.get("price_entities") or [] if isinstance(c, dict)]
+        self._price_platforms = {c.get("entity_id"): c.get("platform") for c in entities}
         current = self._options().get(OPT_PRICE_BUY)
-        if self._usable_price(current):
+        if self._usable_price(current, self._platform_of(current), chosen=True):
             await self._set("prices", "done", current)
             return
         if "price_source" in self._applied():
@@ -591,8 +594,6 @@ class Onboarding:
             return
         # Rola (kupno/sprzedaż) wynika z rozpoznania encji, nie z kolejności w rejestrze: sprzedaż nigdy nie
         # jest ceną kupna, a para powstaje tylko z encji, które już teraz mają pełną serię.
-        entities = [c for c in report.get("price_entities") or [] if isinstance(c, dict)]
-        self._price_platforms = {c.get("entity_id"): c.get("platform") for c in entities}
         usable = [c for c in entities if self._usable_price(c.get("entity_id"), c.get("platform"))]
         pairs = {p.buy: p for p in pair_entities(usable)}
         for cand in usable:

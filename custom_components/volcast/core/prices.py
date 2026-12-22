@@ -488,14 +488,13 @@ def _split_entries(entries: Sequence[Any], step_min: int) -> tuple[list[Any], in
     """Wpisy o różnych długościach → (ta sama seria w jednym kroku `step_min`, długość pierwszego wpisu w min).
 
     Cena wpisu obowiązuje w całym jego przedziale, więc rozłożenie na równe części niczego nie zgaduje.
+    Kolejność i powtórzenia jak w `_ciagla`: porządkujemy sami, z powtórzonej chwili zostaje pierwszy wpis.
     Robimy to tylko dla serii pewnej: każdy wpis ma czytelny początek i koniec, długość jest wielokrotnością
     kroku, następny zaczyna się tam, gdzie skończył się poprzedni, a wynik mieści się w limicie serii.
     W każdym innym przypadku None: wpisy zostają bez zmian i ocenia je zwykła reguła spójności.
     """
     krok = timedelta(minutes=step_min)
-    wynik: list[Any] = []
-    poprzedni_koniec: datetime | None = None
-    pierwszy: timedelta | None = None
+    po_chwili: dict[datetime, tuple[datetime, Mapping[str, Any], str, str]] = {}
     for wpis in entries:
         if not isinstance(wpis, Mapping):
             return None
@@ -507,6 +506,13 @@ def _split_entries(entries: Sequence[Any], step_min: int) -> tuple[list[Any], in
         koniec = _do_minuty(_chwila(wpis[klucz_konca]))
         if start is None or koniec is None or koniec <= start or (koniec - start) % krok:
             return None
+        po_chwili.setdefault(start.astimezone(timezone.utc), (koniec, wpis, klucz_startu, klucz_konca))
+
+    wynik: list[Any] = []
+    poprzedni_koniec: datetime | None = None
+    pierwszy: timedelta | None = None
+    for start in sorted(po_chwili):
+        koniec, wpis, klucz_startu, klucz_konca = po_chwili[start]
         if poprzedni_koniec is not None and start != poprzedni_koniec:
             return None
         poprzedni_koniec = koniec

@@ -345,8 +345,21 @@ def test_amber_unreadable_entry_gives_empty():
         assert _intervals(attrs, tz=SYD) == []
 
 
-def test_amber_forecast_over_the_series_limit_is_not_split_and_gives_empty():
-    # Rozkładanie nie może obejść limitu serii ani rozpisać absurdalnie długiego wpisu na miliony części.
+def test_amber_order_and_repeated_entries_do_not_change_the_grid():
+    # Ogólny adapter sam porządkuje wpisy i bierze pierwszy z powtórzonych — rozkładanie robi to samo,
+    # inaczej taka lista poszłaby do chmury w kroku 30 min.
+    start = datetime(2026, 10, 31, 14, 0, tzinfo=SYD)
+    rows = amber_response(start, count=48)["forecasts"]
+    expected, _ = attributes_from_responses(_amber_source(), {"forecasts": rows}, None, today=TODAY, tz=SYD)
+    for mixed_up in (rows[:1] + rows, rows[::-1], rows + [{**rows[0], "per_kwh": 9.0}]):
+        attrs, _ = attributes_from_responses(_amber_source(), {"forecasts": mixed_up}, None, today=TODAY, tz=SYD)
+        assert _intervals(attrs, tz=SYD) == _intervals(expected, tz=SYD)
+        assert attrs["volcast_first_entry_minutes"] == 30
+
+
+def test_amber_forecast_over_the_five_minute_limit_is_not_split_and_gives_empty():
+    # Po rozłożeniu obowiązuje limit serii 5-minutowej (1200 wpisów); dłuższa lista zostaje bez zmian i odpada
+    # na limicie półgodzin, a absurdalnie długi wpis nie rozpisuje się na miliony części.
     start = datetime(2026, 10, 31, 14, 0, tzinfo=SYD)
     attrs, _ = attributes_from_responses(_amber_source(), amber_response(start, count=288), None,
                                          today=TODAY, tz=SYD)

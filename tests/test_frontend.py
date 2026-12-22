@@ -179,6 +179,21 @@ def test_card_soc_forecast_counts_only_the_rest_of_the_current_slot():
     assert [round(p["do"], 6) for p in line] == [57, 47]
 
 
+def test_card_soc_forecast_clamps_every_slot_to_the_present():
+    # Znacznik bieżącego slotu pochodzi z chwili zapisu sensora; karta otwarta później ma już zaczęty następny.
+    slots = [_discharge("2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z", 1000),
+             _discharge("2026-01-10T11:00:00Z", "2026-01-10T12:00:00Z", 1000)]
+    line = _soc_line(slots, "2026-01-10T11:30:00Z", 80, 10)
+    assert [round(p["do"], 6) for p in line] == [80, 75]
+
+
+def test_card_soc_forecast_survives_a_slot_without_its_end():
+    slots = [_discharge("2026-01-10T10:00:00Z", None, 1000),
+             _discharge("2026-01-10T11:00:00Z", "2026-01-10T12:00:00Z", 1000)]
+    line = _soc_line(slots, "2026-01-10T10:00:00Z", 80, 10)
+    assert [round(p["do"], 6) for p in line] == [80, 70]
+
+
 def test_card_soc_forecast_keeps_limits_and_charging_sign():
     slots = [{"from": "2026-01-10T10:00:00Z", "to": "2026-01-10T13:00:00Z", "action": "charge", "power_w": 5000},
              _discharge("2026-01-10T13:00:00Z", "2026-01-10T19:00:00Z", 5000)]
