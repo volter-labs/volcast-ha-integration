@@ -1,28 +1,31 @@
-"""Karta planu i panel boczny — dodatek do sterowania, nigdy warunek działania."""
+"""Karty dashboardu i panel boczny — dodatek do integracji, nigdy warunek działania."""
 from __future__ import annotations
 
 import logging
 from pathlib import Path
 
 _LOGGER = logging.getLogger(__name__)
-CARD_PATH = "/volcast_static/volcast-plan-card.js"
+STATIC_PATH = "/volcast_static"
+PLAN_CARD = "volcast-plan-card.js"            # tylko wpisy ze sterowaniem
+FORECAST_CARD = "volcast-forecast-card.js"    # każde konto
 PANEL_PATH = "volcast"
 _FLAG = "volcast_frontend"
 
 
-def card_url(version: str | None) -> str:
-    return f"{CARD_PATH}?v={version}" if version and version != "unknown" else CARD_PATH
+def card_url(version: str | None, name: str = PLAN_CARD) -> str:
+    path = f"{STATIC_PATH}/{name}"
+    return f"{path}?v={version}" if version and version != "unknown" else path
 
 
 def resource_action(items: list[dict], url: str) -> tuple[str, str | None]:
     for item in items:
         current = str(item.get("url") or "")
-        if current.split("?", 1)[0] == CARD_PATH:
+        if current.split("?", 1)[0] == url.split("?", 1)[0]:
             return ("none" if current == url else "update"), item.get("id")
     return "create", None
 
 
-async def async_register_card(hass, version: str | None) -> str | None:
+async def async_register_card(hass, version: str | None, name: str = PLAN_CARD) -> str | None:
     """Zarejestruj plik karty pod stałym adresem i, jeśli się da, dopisz go jako zasób.
 
     Rejestracja pliku statycznego i dopisanie go jako zasobu dashboardu to dwa
@@ -30,32 +33,35 @@ async def async_register_card(hass, version: str | None) -> str | None:
     jego porażka kończy funkcję (`None`). Drugi jest wygodą: dashboard w trybie
     YAML nie ma jak przyjąć zasobu (`resources` bez `async_create_item`), a to
     nie może ani zablokować panelu, ani przy każdym reloadzie próbować
-    zarejestrować tę samą ścieżkę drugi raz — HA na duplikat rzuca wyjątkiem,
-    więc flaga `_FLAG` idzie w górę zaraz po udanej rejestracji pliku, żeby
-    kolejne wejścia (np. po zmianie opcji) w ogóle tam nie wracały.
+    zarejestrować tę samą ścieżkę drugi raz — HA na duplikat rzuca wyjątkiem.
+    Dlatego karta trafia do zbioru `_FLAG` jeszcze PRZED pierwszym `await`
+    (HA stawia kilka kont równolegle), a wypada z niego tylko po porażce, żeby
+    następne wejście mogło spróbować ponownie.
     """
-    url = card_url(version)
-    if hass.data.get(_FLAG):
+    url = card_url(version, name)
+    registered: set[str] = hass.data.setdefault(_FLAG, set())
+    if name in registered:
         return url
-    path = str(Path(__file__).parent / "www" / "volcast-plan-card.js")
+    registered.add(name)
+    url_path = f"{STATIC_PATH}/{name}"
+    path = str(Path(__file__).parent / "www" / name)
     try:
         try:
             from homeassistant.components.http import StaticPathConfig
             await hass.http.async_register_static_paths(
-                [StaticPathConfig(CARD_PATH, path, cache_headers=False)])
+                [StaticPathConfig(url_path, path, cache_headers=False)])
         except ImportError:              # HA sprzed StaticPathConfig
-            hass.http.register_static_path(CARD_PATH, path, cache_headers=False)
+            hass.http.register_static_path(url_path, path, cache_headers=False)
     except Exception:  # noqa: BLE001
-        _LOGGER.warning("Volcast plan card could not be registered; add %s as a dashboard resource",
-                        url, exc_info=True)
+        registered.discard(name)
+        _LOGGER.warning("Volcast dashboard card %s could not be registered", name, exc_info=True)
         return None
-    hass.data[_FLAG] = True
 
     try:
         from homeassistant.components.frontend import add_extra_js_url
         add_extra_js_url(hass, url)
     except Exception:  # noqa: BLE001 — frontend niezaładowany (KeyError w HA) albo starsze HA
-        _LOGGER.debug("Volcast plan card not added as an extra frontend module", exc_info=True)
+        _LOGGER.debug("Volcast card %s not added as an extra frontend module", name, exc_info=True)
 
     try:
         resources = getattr(hass.data.get("lovelace"), "resources", None)
@@ -71,7 +77,7 @@ async def async_register_card(hass, version: str | None) -> str | None:
                 # Tryb YAML: nic tu nie dopiszemy programowo.
                 _LOGGER.info("Dashboard is in YAML mode; add %s as a Lovelace resource manually", url)
     except Exception:  # noqa: BLE001 — zasób jest wygodą, nie warunkiem karty
-        _LOGGER.debug("Volcast plan card resource registration skipped", exc_info=True)
+        _LOGGER.debug("Volcast card %s: resource registration skipped", name, exc_info=True)
 
     return url
 

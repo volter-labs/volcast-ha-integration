@@ -16,8 +16,8 @@ JS = Path(__file__).parents[1] / "custom_components" / "volcast" / "www" / "volc
 
 
 def test_card_url_versioned_and_path_bare():
-    assert fe.card_url("2.0.0b2") == f"{fe.CARD_PATH}?v=2.0.0b2"
-    assert fe.card_url(None) == fe.card_url("unknown") == fe.CARD_PATH and "?" not in fe.CARD_PATH
+    assert fe.card_url("2.0.0b2") == "/volcast_static/volcast-plan-card.js?v=2.0.0b2"
+    assert fe.card_url(None) == fe.card_url("unknown") == "/volcast_static/volcast-plan-card.js"
 
 
 def test_resource_action():
@@ -51,7 +51,7 @@ def test_register_card_yaml_resources_still_returns_url():
     hass = SimpleNamespace(data={"lovelace": SimpleNamespace(resources=res)},
                            http=SimpleNamespace(async_register_static_paths=AsyncMock()))
     assert asyncio.run(fe.async_register_card(hass, "3")) == fe.card_url("3")
-    assert hass.data.get("volcast_frontend") is True
+    assert fe.PLAN_CARD in hass.data["volcast_frontend"]
 
 
 def test_register_card_survives_frontend_not_loaded(monkeypatch):
@@ -63,8 +63,52 @@ def test_register_card_survives_frontend_not_loaded(monkeypatch):
     hass = SimpleNamespace(data={"lovelace": SimpleNamespace(resources=res)},
                            http=SimpleNamespace(async_register_static_paths=AsyncMock()))
     assert asyncio.run(fe.async_register_card(hass, "2")) == fe.card_url("2")
-    assert hass.data.get("volcast_frontend") is True
+    assert fe.PLAN_CARD in hass.data["volcast_frontend"]
     res.async_create_item.assert_awaited_once()
+
+
+def _hass_with_resources(items=()):
+    res = SimpleNamespace(async_get_info=AsyncMock(), async_items=lambda: list(items), async_create_item=AsyncMock(),
+                          async_update_item=AsyncMock())
+    return SimpleNamespace(data={"lovelace": SimpleNamespace(resources=res)},
+                           http=SimpleNamespace(async_register_static_paths=AsyncMock())), res
+
+
+def test_each_card_has_its_own_file_and_resource():
+    hass, res = _hass_with_resources()
+    urls = [asyncio.run(fe.async_register_card(hass, "2", name)) for name in (fe.FORECAST_CARD, fe.PLAN_CARD)]
+    assert urls == ["/volcast_static/volcast-forecast-card.js?v=2", "/volcast_static/volcast-plan-card.js?v=2"]
+    assert [c.args[0]["url"] for c in res.async_create_item.await_args_list] == urls
+    paths = [c.args[0][0] for c in hass.http.async_register_static_paths.await_args_list]
+    for path, name in zip(paths, (fe.FORECAST_CARD, fe.PLAN_CARD)):
+        assert path.url_path.endswith(name) and Path(path.path).is_file() and Path(path.path).name == name
+
+
+def test_resource_of_the_other_card_is_never_overwritten():
+    plan = {"id": "p", "url": fe.card_url("1")}
+    assert fe.resource_action([plan], fe.card_url("2", fe.FORECAST_CARD)) == ("create", None)
+    assert fe.resource_action([plan], fe.card_url("2")) == ("update", "p")
+
+
+def test_two_accounts_starting_together_register_the_file_once():
+    """HA stawia wpisy równolegle, a powtórna rejestracja tej samej ścieżki kończy się wyjątkiem."""
+    hass, _res = _hass_with_resources()
+
+    async def slow(_paths):
+        await asyncio.sleep(0)
+    hass.http.async_register_static_paths = AsyncMock(side_effect=slow)
+
+    async def both():
+        return await asyncio.gather(*(fe.async_register_card(hass, "2", fe.FORECAST_CARD) for _ in range(2)))
+    assert asyncio.run(both()) == [fe.card_url("2", fe.FORECAST_CARD)] * 2
+    assert hass.http.async_register_static_paths.await_count == 1
+
+
+def test_failed_registration_can_be_repeated():
+    hass, _res = _hass_with_resources()
+    hass.http.async_register_static_paths = AsyncMock(side_effect=[RuntimeError, None])
+    assert asyncio.run(fe.async_register_card(hass, "2", fe.FORECAST_CARD)) is None
+    assert asyncio.run(fe.async_register_card(hass, "2", fe.FORECAST_CARD)) == fe.card_url("2", fe.FORECAST_CARD)
 
 
 def test_register_panel_calls_panel_custom_with_expected_kwargs(monkeypatch):

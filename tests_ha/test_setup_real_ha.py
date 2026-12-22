@@ -14,7 +14,7 @@ import homeassistant.util.dt as dt_util
 
 from custom_components.volcast.const import DOMAIN
 from custom_components.volcast.control import history_import as hi
-from custom_components.volcast.frontend import CARD_PATH, PANEL_PATH
+from custom_components.volcast.frontend import FORECAST_CARD, PANEL_PATH, card_url
 
 from .conftest import API_KEY, BACKEND, ENTITY_OPTIONS, OWNED, InverterServices, add_goodwe
 from .conftest import control_of as _control
@@ -101,6 +101,50 @@ async def test_removal_restores_owned_inverter_and_wipes_store(hass: HomeAssista
     assert "volcast.control.paired01" not in hass_storage
 
 
+CARD_PATH = card_url(None)
+FORECAST_PATH = card_url(None, FORECAST_CARD)
+
+
+async def test_forecast_card_works_for_an_account_without_control(hass: HomeAssistant, forecast_api, hass_client):
+    """Konto samej prognozy: karta jest pod swoim adresem i w zasobach; karty planu i panelu nie ma."""
+    from homeassistant.components.frontend import DATA_PANELS
+
+    assert await async_setup_component(hass, "lovelace", {})
+    entry = _entry(hass, paired=False)
+    await _setup(hass, entry)
+    assert entry.state is ConfigEntryState.LOADED and _control(hass, entry) is None
+    client = await hass_client()
+    resp = await client.get(FORECAST_PATH)
+    assert resp.status == 200 and "volcast-forecast-card" in await resp.text()
+    assert (await client.get(CARD_PATH)).status == 404
+    assert PANEL_PATH not in hass.data.get(DATA_PANELS, {})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [r["url"].split("?")[0] for r in hass.data["lovelace"].resources.async_items()] == [FORECAST_PATH]
+
+
+async def test_forecast_card_is_served_even_when_the_first_refresh_fails(hass: HomeAssistant, network_down, hass_client):
+    """Start HA bez internetu: wpis czeka na ponowienie, a karta z dashboardu nie może być „nieznanym elementem"."""
+    entry = _entry(hass, paired=False)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert (await (await hass_client()).get(FORECAST_PATH)).status == 200
+
+
+async def test_forecast_card_finds_its_entities_and_data(hass: HomeAssistant, forecast_api):
+    """Karta szuka encji po `platform`, `translation_key` i `device_id` — dokładnie to frontend dostaje z rejestru."""
+    forecast_api.payload["attributes"]["actual_hourly"] = [{"hour": 8, "kwh": 0.4}]
+    entry = _entry(hass, paired=False)
+    await _setup(hass, entry)
+    found = {e.translation_key: e for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)}
+    today, status = found["energy_today"], found["api_status"]
+    assert today.platform == status.platform == "volcast" and today.device_id == status.device_id is not None
+    attrs = hass.states.get(today.entity_id).attributes
+    assert attrs["actual_hourly"] == [{"hour": 8, "kwh": 0.4}]
+    assert attrs["forecast"][0]["date"] == attrs["date"]
+
+
 async def test_card_static_path_panel_and_storage_resource(hass: HomeAssistant, network_down, hass_client):
     assert await async_setup_component(hass, "lovelace", {})
     entry = _entry(hass)
@@ -116,8 +160,8 @@ async def test_card_static_path_panel_and_storage_resource(hass: HomeAssistant, 
     assert panel.config["_panel_custom"]["module_url"].split("?")[0] == CARD_PATH
     resources = hass.data["lovelace"].resources
     await resources.async_get_info()
-    urls = [r["url"] for r in resources.async_items()]
-    assert sum(u.split("?")[0] == CARD_PATH for u in urls) == 1
+    urls = [r["url"].split("?")[0] for r in resources.async_items()]
+    assert sorted(urls) == sorted([FORECAST_PATH, CARD_PATH])
     # Przeładowanie nie dubluje zasobu ani ścieżki (flaga), panel wraca.
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
@@ -233,7 +277,8 @@ async def test_card_added_as_extra_frontend_module_once_on_a_normal_install(hass
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     urls = [u for u in hass.data[DATA_EXTRA_MODULE_URL].urls if u.split("?")[0] == CARD_PATH]
-    assert len(urls) == 1 and changes == [("added", urls[0])]
+    assert len(urls) == 1 and changes.count(("added", urls[0])) == 1
+    assert [u.split("?")[0] for _change, u in changes] == [FORECAST_PATH, CARD_PATH]
 
 
 async def test_device_registry_view_is_read_without_deprecation(hass: HomeAssistant, caplog):
