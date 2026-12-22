@@ -350,3 +350,11 @@ def test_without_hourly_forecast_there_is_no_calibration_badge():
     html = _html(_hass(today=_today(detailedHourly=[])))
     assert "Czeka na produkcję" not in html and "Kalibracja włączona" not in html
     assert _tiles(html)["Jutro"].startswith("29")
+
+
+def test_production_without_hours_does_not_claim_missing_readings():
+    """Serwer bez `actual_hourly`: suma dnia jest, więc „Brak pomiaru” przy godzinach byłby nieprawdą."""
+    html = _html(_hass(today=_today(actual_hourly=None, actual_so_far_kwh=10.0)))
+    assert _tiles(html)["Zrobione"].startswith("10") and "Brak pomiaru" not in html and "Oczekiwane" in html
+    html = _html(_hass(today=_today(actual_hourly=None, actual_so_far_kwh=0)))
+    assert "Brak pomiaru" in html                            # suma zero: pomiary naprawdę nie przyszły

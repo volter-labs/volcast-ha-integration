@@ -138,7 +138,9 @@ function godzinyDnia(a, teraz, auto) {
     .map((e) => [liczba(e.hour), liczba(e.kwh)])
     .filter(([h, v]) => h !== null && v !== null));
   const ostatniPomiar = Math.max(-1, ...zmierzone.keys());
-  const czekamy = auto || zmierzone.size > 0;
+  // Uzysk dnia bez rozpisania na godziny (starszy serwer): nie wiemy, której godziny brakuje, więc nie zgadujemy.
+  const bezGodzin = !zmierzone.size && uzyskZDzis(a) && liczba(a.actual_so_far_kwh) > 0;
+  const czekamy = !bezGodzin && (auto || zmierzone.size > 0);
   const godziny = lista(a.detailedHourly).map((e) => {
     const start = Date.parse(e.period_start);
     const h = Number(String(e.period_start).slice(11, 13));
