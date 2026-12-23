@@ -178,6 +178,7 @@ The forecast engine is the same on both lines: the model, calibration, sensors, 
 ### Features
 
 - **Energy Dashboard integration** — appears as a solar forecast source in the HA Energy Dashboard
+- **Dashboard card** — forecast, production by hour and the next days in one card, no YAML needed
 - **7-day forecast** — daily energy (kWh) and peak power (kW) for up to 7 days
 - **Hourly & 5-min data** — `detailedHourly` and `detailedForecast` attributes on every daily sensor
 - **Live power estimate** — interpolated current power output (W)
@@ -316,6 +317,32 @@ navigate back to previous days the Energy Dashboard still shows what was
 forecast for those days — not just today and the future. The history is
 persisted across restarts.
 
+## Forecast card
+
+The integration adds a ready-made **Volcast Forecast** card. It finds your forecast sensors by itself, so there is nothing to configure.
+
+1. Open one of your own dashboards. The built-in **Energy** panel does not accept cards.
+2. Click the pencil in the top right corner, then **Add card**.
+3. Choose the **By card** tab (the dialog opens on **By entity**) and search for **Volcast Forecast**. On older Home Assistant versions, pick it from the list of card types.
+4. Save.
+
+You can also add it as a manual card:
+
+```yaml
+type: custom:volcast-forecast-card
+```
+
+If you have several Volcast entries, add `entity:` with the "energy today" sensor of the entry to show.
+
+What the card shows:
+
+- **Forecast** — the line, and the total for today, tomorrow and the next days.
+- **Production** — solid bars, only for hours with a real reading. The card follows the update interval of the integration, so the last hour can appear with a delay. Until then it is shown as **Expected**.
+- **No reading** — an hour that should have a reading but does not. After a data gap its energy still counts in **Produced**, because the total is known but the split between hours is not.
+- Bars can be lower than the forecast when the inverter limits its output, for example with a full battery and export limits.
+
+If the card shows "Custom element doesn't exist" right after an update, reload the page (Ctrl+F5) or restart the mobile app.
+
 ## Sensor Attributes
 
 Each daily energy sensor (`energy_today`, `energy_tomorrow`, days 3–7) exposes rich attributes for advanced automations:
@@ -331,6 +358,7 @@ Each daily energy sensor (`energy_today`, `energy_tomorrow`, days 3–7) exposes
 | `cloud_cover_pct` | `float` | Average cloud cover percentage |
 
 The `energy_today` sensor additionally includes a `forecast` attribute with a 7-day daily summary.
+When your account sends production data, it also has `actual_so_far_kwh` (production so far today) and `actual_hourly` (`[{"hour": 10, "kwh": 3.1}, ...]`, measured hours only).
 
 ### Accessing hourly data in templates
 
