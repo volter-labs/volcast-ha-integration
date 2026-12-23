@@ -42,7 +42,8 @@ def _fake_callback(func):
 
 class _FakeEvent:
     """Stub for homeassistant.core.Event."""
-    def __init__(self, data=None):
+    def __init__(self, event_type="", data=None):
+        self.event_type = event_type
         self.data = data or {}
 
 

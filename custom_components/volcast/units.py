@@ -12,10 +12,10 @@ POWER_UNIT = "W"
 
 def normalize_unit(unit: Any, canonical: str) -> str:
     """Jednostka czujnika; brak albo inna wielkość liter ("KWh") = jednostka kanoniczna, jak dotąd."""
-    if not isinstance(unit, str) or not unit.strip():
+    if not isinstance(unit, str) or unit.strip().casefold() in ("", canonical.casefold()):
         return canonical
-    unit = unit.strip()
-    return canonical if unit.casefold() == canonical.casefold() else unit
+    # Bez obcinania spacji: " Wh " to dla HA nieznana jednostka i rekorder jej nie przelicza.
+    return unit
 
 
 def is_energy_unit(unit: str) -> bool:

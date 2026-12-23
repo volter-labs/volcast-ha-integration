@@ -174,6 +174,11 @@ class DailyReconciler:
             )
             return ReconcileResult(skipped=True, reason="no_stats")
 
+        if self._tracker.unit_changed_on(target_date.isoformat()):
+            # Statystyki HA moga miec tego dnia skok calego licznika. Brak godzin jest lepszy niz zla liczba.
+            _LOGGER.info("Skip reconcile %s: the unit of %s changed", target_date, self._energy_entity)
+            return ReconcileResult(skipped=True, reason="unit_changed")
+
         await self._tracker._load_accepted_store()
         accepted_hours = set(self._tracker._accepted.get(target_date.isoformat(), []))
 
