@@ -85,6 +85,13 @@ class VolcastData:
     submit_url: str = ""
     # Tekst atrybucji z API (bez zmian); domyślnie źródło Open-Meteo.
     attribution: str = DEFAULT_ATTRIBUTION
+    # Źródło produkcji i kalibracja z serwera; None, gdy serwer ich nie wysłał
+    production_source: str | None = None
+    production_source_detail: str | None = None
+    calibration: dict[str, Any] | None = None
+    # Uzysk dzisiejszej doby i zmierzone godziny `{"hour", "kwh"}` — karta prognozy
+    actual_so_far_kwh: float | None = None
+    actual_hourly: list[dict[str, Any]] | None = None
 
 
 class VolcastCoordinator(DataUpdateCoordinator[VolcastData]):
@@ -324,7 +331,33 @@ def _parse_response(raw: dict[str, Any], hass: HomeAssistant) -> VolcastData:
         submit_url=attrs.get("submit_url", ""),
         # Pole top-level, obecne tylko przy licencjonowanym źródle pogody.
         attribution=_clean_attribution(raw.get("attribution")),
+        production_source=attrs.get("production_source"),
+        production_source_detail=attrs.get("production_source_detail"),
+        calibration=cal if isinstance(cal := attrs.get("calibration"), dict) else None,
+        actual_so_far_kwh=_kwh(attrs.get("actual_so_far_kwh")),
+        actual_hourly=_actual_hourly(attrs.get("actual_hourly")),
     )
+
+
+def _kwh(value: Any) -> float | None:
+    """Liczba kWh z odpowiedzi API; brak albo nie-liczba = None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return None
+    return float(value)
+
+
+def _actual_hourly(value: Any) -> list[dict[str, Any]] | None:
+    """Zmierzone godziny z odpowiedzi API; wadliwe pozycje pomijamy, a pusty wynik to brak danych (None)."""
+    if not isinstance(value, list):
+        return None
+    hours = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        hour, kwh = item.get("hour"), _kwh(item.get("kwh"))
+        if type(hour) is int and 0 <= hour <= 23 and kwh is not None:
+            hours.append({"hour": hour, "kwh": kwh})
+    return hours or None
 
 
 def _build_wh_hours(

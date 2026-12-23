@@ -69,6 +69,7 @@ class VolcastBaseSensor(CoordinatorEntity[VolcastCoordinator], SensorEntity):
         "detailedHourly",
         "hours",
         "forecast",
+        "actual_hourly",
     })
 
     def __init__(
@@ -239,6 +240,11 @@ class VolcastEnergyTodaySensor(VolcastBaseSensor):
                 for d in self._data.forecast
             ]
             attrs["nowcast_applied"] = self._data.nowcast_applied
+            # Uzysk dziś; pola nieobecne, gdy serwer ich nie wysłał
+            for key in ("actual_so_far_kwh", "actual_hourly"):
+                value = getattr(self._data, key)
+                if value is not None:
+                    attrs[key] = value
         return attrs
 
 
@@ -430,6 +436,9 @@ class VolcastApiStatusSensor(VolcastBaseSensor):
             "api_version": self._data.api_version,
             "nowcast_applied": self._data.nowcast_applied,
             "nowcast_ratio": self._data.nowcast_ratio,
+            "production_source": self._data.production_source,
+            "production_source_detail": self._data.production_source_detail,
+            "last_production_hour": (self._data.calibration or {}).get("last_hour"),
         }
 
         # Production tracker info (jeśli aktywny)

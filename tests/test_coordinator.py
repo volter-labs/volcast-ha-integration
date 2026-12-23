@@ -476,3 +476,39 @@ class TestAttribution:
 
     def test_error_data_has_default_attribution(self):
         assert _error_data("Premium required").attribution == "Weather: Open-Meteo"
+
+
+def test_parse_response_reads_measured_hours_of_today():
+    raw = _make_api_response(forecast=[])
+    assert _parse_response(raw, FakeHass()).actual_hourly is None
+    raw["attributes"]["actual_hourly"] = [
+        {"hour": 8, "kwh": 0.123}, {"hour": 9, "kwh": 0}, {"hour": 24, "kwh": 1}, {"hour": 10, "kwh": "x"},
+        {"hour": True, "kwh": 1}, {"hour": 11.5, "kwh": 1}, None, {"kwh": 1}, {"hour": 12, "kwh": 2.5, "extra": "y"}]
+    assert _parse_response(raw, FakeHass()).actual_hourly == [
+        {"hour": 8, "kwh": 0.123}, {"hour": 9, "kwh": 0.0}, {"hour": 12, "kwh": 2.5}]
+
+
+@pytest.mark.parametrize("value", [None, [], "x", {"hour": 8, "kwh": 1}, [{"hour": 99, "kwh": 1}]])
+def test_unusable_measured_hours_are_absent_not_empty(value):
+    raw = _make_api_response(forecast=[])
+    raw["attributes"]["actual_hourly"] = value
+    assert _parse_response(raw, FakeHass()).actual_hourly is None
+
+
+def test_parse_response_reads_production_source_and_calibration():
+    raw = _make_api_response(forecast=[])
+    empty = _parse_response(raw, FakeHass())
+    assert empty.production_source is None and empty.calibration is None and empty.actual_so_far_kwh is None
+    last = {"date": "2026-12-22", "hour": 12}
+    raw["attributes"].update(production_source="telemetry", production_source_detail="cloud:x",
+                             calibration={"last_hour": last}, actual_so_far_kwh=1.9)
+    data = _parse_response(raw, FakeHass())
+    assert (data.production_source, data.production_source_detail) == ("telemetry", "cloud:x")
+    assert data.calibration["last_hour"] == last and data.actual_so_far_kwh == 1.9
+
+
+@pytest.mark.parametrize("value", ["x", ["x"], 1])
+def test_malformed_calibration_is_ignored(value):
+    raw = _make_api_response(forecast=[])
+    raw["attributes"]["calibration"] = value
+    assert _parse_response(raw, FakeHass()).calibration is None
