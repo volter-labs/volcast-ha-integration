@@ -42,7 +42,8 @@ def _fake_callback(func):
 
 class _FakeEvent:
     """Stub for homeassistant.core.Event."""
-    def __init__(self, data=None):
+    def __init__(self, event_type="", data=None):
+        self.event_type = event_type
         self.data = data or {}
 
 
@@ -236,9 +237,28 @@ class _FakeRecorderInstance:
 _make_module("homeassistant.components.recorder", {
     "get_instance": MagicMock(return_value=_FakeRecorderInstance()),
 })
+
+
+# --- homeassistant.util.unit_conversion --- (ten sam wzór co HA: wartość / z * na)
+def _fake_unit_converter(ratios: dict[str, float]):
+    class _FakeUnitConverter:
+        VALID_UNITS = set(ratios)
+
+        @classmethod
+        def convert(cls, value, from_unit, to_unit):
+            return value if from_unit == to_unit else (value / ratios[from_unit]) * ratios[to_unit]
+
+    return _FakeUnitConverter
+
+
+_make_module("homeassistant.util.unit_conversion", {
+    "EnergyConverter": _fake_unit_converter({"Wh": 1e3, "kWh": 1, "MWh": 1 / 1e3, "MJ": 3.6}),
+    "PowerConverter": _fake_unit_converter({"W": 1, "kW": 1 / 1000, "MW": 1 / 1e6}),
+})
 _make_module("homeassistant.components.recorder.statistics", {
     # Default returns no entries; tests override via patch().
     "statistics_during_period": MagicMock(return_value={}),
+    "get_metadata": MagicMock(return_value={}),
 })
 
 
