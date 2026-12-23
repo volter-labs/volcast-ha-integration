@@ -19,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DEFAULT_SUBMIT_URL
 from .http_retry import http_with_retry
+from .units import ENERGY_UNIT, POWER_UNIT, normalize_unit, to_kwh, to_watts
 
 STORAGE_KEY = "volcast_production_queue"
 STORAGE_VERSION = 1
@@ -78,7 +79,12 @@ MAX_GAP_HOURS = 36
 #                   HA w ciszy) pierwszy odczyt liczy delte od niego;
 #   "flushed"     — {date, hour} ostatniej godziny, ktora wyslalismy do backendu;
 #   "covers_from" — {date, hour} gdy odczyt biezacej godziny obejmuje tez
-#                   wczesniejsze godziny bez zdarzen (przezywa restart).
+#                   wczesniejsze godziny bez zdarzen (przezywa restart);
+#   "unit"        — jednostka czujnika, z ktorej przeliczono "value" i "last" na
+#                   kWh; brak pola = kWh albo czujnik bez jednostki. Starsze wersje
+#                   zapisywaly surowa wartosc czujnika bez tego pola, wiec ich
+#                   rekord jest wazny tylko dla czujnika w kWh;
+#   "incomplete"  — True, gdy baseline powstal po zmianie jednostki w srodku godziny.
 
 # Powody odrzucenia readinga przez backend, których NIE warto retry'ować:
 # semantycznie permanentne — kolejne wysyłanie zawsze da ten sam rezultat.
@@ -118,6 +124,8 @@ class HourBucket:
     # delcie tego bucketa, i liczba godzin objetych delta (od covers_from do hour).
     covers_from: tuple[str, int] | None = None
     covers_hours: int = 1
+    # Licznik zaczety od nowa w srodku godziny (zmiana jednostki czujnika) — godziny nie wysylamy.
+    incomplete: bool = False
 
 
 def _hour_dt(date_str: str, hour: int) -> datetime:
@@ -176,6 +184,10 @@ class VolcastProductionTracker:
         self._baseline_store = Store(hass, BASELINE_STORAGE_VERSION, BASELINE_STORAGE_KEY)
         self._baseline: dict[str, Any] | None = None
         self._baseline_loaded: bool = False
+        # Jednostka czujnika, z ktorej pochodzi zapamietany stan licznika (None = nie ma stanu).
+        self._counter_unit: str | None = None
+        # Pary (encja, jednostka) juz zgloszone w logu jako nieobslugiwane.
+        self._unit_warned: set[tuple[str, str]] = set()
         # Ostatni stan licznika {value, ts, date, hour} i ostatnia wyslana godzina
         # {date, hour} — oba trwale w tym samym Store (patrz BASELINE_STORAGE_KEY).
         self._last_state: dict[str, Any] | None = None
@@ -268,6 +280,7 @@ class VolcastProductionTracker:
             data = await self._baseline_store.async_load()
             if isinstance(data, dict) and ("value" in data or "last" in data):
                 self._baseline = data
+                self._counter_unit = data.get("unit", ENERGY_UNIT)
                 last = data.get("last")
                 if isinstance(last, dict):
                     self._last_state = dict(last)
@@ -302,10 +315,18 @@ class VolcastProductionTracker:
                 }
             else:
                 record.pop("covers_from", None)
+            if bucket.incomplete:
+                record["incomplete"] = True
+            else:
+                record.pop("incomplete", None)
         if self._last_state is not None:
             record["last"] = dict(self._last_state)
         if self._flushed is not None:
             record["flushed"] = dict(self._flushed)
+        if self._counter_unit not in (None, ENERGY_UNIT):
+            record["unit"] = self._counter_unit
+        else:
+            record.pop("unit", None)
         if not record or record == self._baseline:
             return
         self._baseline = record
@@ -329,6 +350,51 @@ class VolcastProductionTracker:
             return None
         value = b.get("value")
         return float(value) if isinstance(value, (int, float)) else None
+
+    def _is_incomplete_baseline(self, hour_dt: datetime) -> bool:
+        """Czy utrwalony baseline tej godziny powstal po zmianie jednostki czujnika."""
+        b = self._baseline or {}
+        return bool(b.get("incomplete")) and self._baseline_for_hour(hour_dt.hour, hour_dt) is not None
+
+    def _restart_counter(self, bucket: HourBucket, unit: str) -> None:
+        """Zmiana jednostki czujnika energii: licz od biezacego odczytu, bez zapamietanego stanu.
+
+        Nie wiadomo, czy wartosc przeliczono razem z jednostka, czy zmieniono sama etykiete (albo rekord
+        zapisala starsza wersja, bez przeliczenia) — roznica wzgledem starego stanu moglaby byc 1000x za duza.
+        Biezaca godzina jest przez to niepelna: nie wysylamy jej, uzupelni ja reconciler ze statystyk HA.
+        """
+        _LOGGER.info(
+            "Unit of %s changed from %s to %s: the energy counter starts from the current reading",
+            self._energy_entity, self._counter_unit, unit,
+        )
+        self._last_state = None
+        self._baseline = {
+            k: v for k, v in (self._baseline or {}).items()
+            if k not in ("value", "date", "hour", "covers_from", "last", "incomplete")
+        }
+        bucket.energy_start = None
+        bucket.energy_latest = None
+        bucket.covers_from = None
+        bucket.covers_hours = 1
+        bucket.incomplete = True
+
+    def _canonical_value(self, entity_id: str, state: Any, value: float) -> float | None:
+        """Wartosc czujnika w kWh / W; None = jednostka nieobslugiwana (jeden wpis w logu)."""
+        if entity_id == self._energy_entity:
+            canonical, convert = ENERGY_UNIT, to_kwh
+        elif entity_id in (self._power_entity, self._battery_charge_power_entity):
+            canonical, convert = POWER_UNIT, to_watts
+        else:
+            return value
+        unit = normalize_unit(state.attributes.get("unit_of_measurement"), canonical)
+        converted = convert(value, unit)
+        if converted is None and (entity_id, unit) not in self._unit_warned:
+            self._unit_warned.add((entity_id, unit))
+            _LOGGER.warning(
+                "Production entity %s reports in unit %s, which cannot be converted to %s; its values are ignored",
+                entity_id, unit, canonical,
+            )
+        return converted
 
     @staticmethod
     def _set_covers(bucket: HourBucket, first: datetime, cur: datetime) -> None:
@@ -375,7 +441,7 @@ class VolcastProductionTracker:
                 flushed_dt = _hour_dt(self._flushed["date"], int(self._flushed["hour"]))
             except (KeyError, TypeError, ValueError):
                 flushed_dt = None
-        if flushed_dt is not None and flushed_dt >= last_dt:
+        if (flushed_dt is not None and flushed_dt >= last_dt) or self._is_incomplete_baseline(last_dt):
             first = last_dt + timedelta(hours=1)
             bucket.energy_start = last_value
         else:
@@ -450,6 +516,9 @@ class VolcastProductionTracker:
             value = float(new_state.state)
         except (ValueError, TypeError):
             return
+        value = self._canonical_value(event.data.get("entity_id", ""), new_state, value)
+        if value is None:
+            return
 
         now = self._get_local_now()
         current_hour = now.hour
@@ -472,6 +541,7 @@ class VolcastProductionTracker:
                 recovered = self._baseline_for_hour(current_hour, now)
                 if recovered is not None:
                     self._current_bucket.energy_start = recovered
+                    self._current_bucket.incomplete = self._is_incomplete_baseline(now)
                     cf = (self._baseline or {}).get("covers_from")
                     if isinstance(cf, dict):
                         try:
@@ -490,6 +560,10 @@ class VolcastProductionTracker:
         bucket = self._current_bucket
 
         if entity_id == self._energy_entity:
+            unit = normalize_unit(new_state.attributes.get("unit_of_measurement"), ENERGY_UNIT)
+            if self._counter_unit not in (None, unit):
+                self._restart_counter(bucket, unit)
+            self._counter_unit = unit
             if bucket.energy_start is None:
                 self._recover_energy_start(bucket, value, now)
                 if bucket.energy_start is None:
@@ -608,6 +682,11 @@ class VolcastProductionTracker:
         # restarcie wiedziec, od ktorej godziny energia jest jeszcze niezaraportowana.
         self._flushed = {"date": production_date, "hour": prev_hour}
         await self._persist_baseline(now)
+
+        if bucket.incomplete:
+            _LOGGER.info("Production for %s %02d:00 not sent: the unit of the energy sensor changed during "
+                         "that hour, so the hour is incomplete", production_date, prev_hour)
+            return
 
         await self._async_submit([reading])
 
