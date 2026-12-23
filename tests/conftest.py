@@ -60,6 +60,7 @@ class _SupportsResponse(str, __import__("enum").Enum):
 _make_module("homeassistant")
 _make_module("homeassistant.core", {
     "SupportsResponse": _SupportsResponse,
+    "HassJob": lambda target, *args, **kwargs: target,
     "HomeAssistant": _FakeHomeAssistant,
     "Event": _FakeEvent,
     "callback": _fake_callback,
@@ -160,6 +161,7 @@ class _FakeStore:
 
 _make_module("homeassistant.helpers.storage", {"Store": _FakeStore})
 _make_module("homeassistant.helpers.event", {
+    "async_call_later": lambda hass, delay, action: (lambda: None),
     "async_track_state_change_event": MagicMock(return_value=MagicMock()),
     "async_track_time_interval": MagicMock(return_value=MagicMock()),
     "async_track_time_change": MagicMock(return_value=MagicMock()),
@@ -373,7 +375,10 @@ class _FakeSection:
         return self.schema(value)
 
 
-_make_module("homeassistant.data_entry_flow", {"section": _FakeSection})
+_make_module("homeassistant.data_entry_flow", {
+    "section": _FakeSection,
+    "UnknownFlow": type("UnknownFlow", (Exception,), {}),
+})
 
 # --- homeassistant.components.repairs (przepływ naprawy) ---
 class _FakeRepairsFlow:

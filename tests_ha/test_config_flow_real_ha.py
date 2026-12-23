@@ -16,6 +16,9 @@ from homeassistant.helpers.translation import async_get_translations
 from homeassistant.setup import async_setup_component
 import homeassistant.util.dt as dt_util
 
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+from custom_components import volcast
 from custom_components.volcast import config_flow as cf
 from custom_components.volcast.cloud.client import Backend, PairingSession, PollResult
 from custom_components.volcast.const import DOMAIN
@@ -97,6 +100,152 @@ async def test_pairing_external_step_to_entry(hass: HomeAssistant, pairing, netw
     assert entry.state is ConfigEntryState.LOADED
     # Poświadczenia wydane — zamknięcie kreatora nie anuluje sesji.
     assert FakePairing.instances[0].cancelled == []
+
+
+async def _grace_passes(hass: HomeAssistant) -> None:
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=cf.PAIR_FINISH_GRACE_S + 1))
+    await hass.async_block_till_done()
+
+
+async def test_pairing_finishes_when_the_window_is_lost(hass: HomeAssistant, pairing, network_down):
+    """Telefon przełączony do aplikacji: okno HA traci połączenie i nigdy nie pobiera ostatniego kroku."""
+    release, _ = pairing
+    result = await _to_pair(hass)
+    release.set()
+    await hass.async_block_till_done()
+    assert hass.config_entries.async_entries(DOMAIN) == []
+
+    await _grace_passes(hass)
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1 and entries[0].state is ConfigEntryState.LOADED
+    assert entries[0].data["backend"] == BACKEND and entries[0].data["pairing"]["session_id"] == "sess1"
+    assert hass.config_entries.flow.async_progress() == []
+    assert FakePairing.instances[0].cancelled == []
+
+
+async def test_lost_window_still_upgrades_the_api_key_entry(hass: HomeAssistant, pairing, network_down):
+    release, _ = pairing
+    entry = make_entry(hass, paired=False)
+    await _to_pair(hass)
+    release.set()
+    await hass.async_block_till_done()
+    await _grace_passes(hass)
+    assert [e.entry_id for e in hass.config_entries.async_entries(DOMAIN)] == [entry.entry_id]
+    assert entry.data["backend"] == BACKEND and entry.data["pairing"]["session_id"] == "sess1"
+
+
+async def test_live_window_finishes_once(hass: HomeAssistant, pairing, network_down):
+    release, _ = pairing
+    result = await _to_pair(hass)
+    release.set()
+    await hass.async_block_till_done()
+    done = await hass.config_entries.flow.async_configure(result["flow_id"])
+    assert done["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    before = dict(done["result"].data)
+    await _grace_passes(hass)
+    assert len(hass.config_entries.async_entries(DOMAIN)) == 1 and dict(done["result"].data) == before
+
+
+@pytest.fixture
+def slow_setup(monkeypatch):
+    """Start wpisu czeka na `gate`; `runs` liczy starty."""
+    gate, runs = asyncio.Event(), []
+    original = volcast.async_setup_entry
+
+    async def setup(hass, entry):
+        runs.append(entry.entry_id)
+        await gate.wait()
+        return await original(hass, entry)
+    monkeypatch.setattr(volcast, "async_setup_entry", setup)
+    return gate, runs
+
+
+async def _until(condition) -> None:
+    for _ in range(200):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met")
+
+
+async def test_timer_during_a_slow_finish_does_nothing(hass: HomeAssistant, pairing, network_down, slow_setup):
+    release, _ = pairing
+    gate, runs = slow_setup
+    result = await _to_pair(hass)
+    release.set()
+    await hass.async_block_till_done()
+    window = asyncio.create_task(hass.config_entries.flow.async_configure(result["flow_id"]))
+    await _until(lambda: runs)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=cf.PAIR_FINISH_GRACE_S + 1))
+    await asyncio.sleep(0.05)
+    gate.set()
+    done = await window
+    await hass.async_block_till_done()
+    assert done["type"] is FlowResultType.CREATE_ENTRY and len(runs) == 1
+
+
+async def test_window_back_during_a_slow_finish_does_not_reload(hass: HomeAssistant, pairing, network_down, slow_setup):
+    release, _ = pairing
+    gate, runs = slow_setup
+    result = await _to_pair(hass)
+    release.set()
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=cf.PAIR_FINISH_GRACE_S + 1))
+    await _until(lambda: runs)
+    back = await hass.config_entries.flow.async_configure(result["flow_id"])
+    assert back["type"] is FlowResultType.ABORT and back["reason"] == "paired_existing"
+    gate.set()
+    await hass.async_block_till_done()
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1 and entries[0].state is ConfigEntryState.LOADED and len(runs) == 1
+    assert hass.config_entries.flow.async_progress() == []
+
+
+async def test_failed_finish_is_logged_and_the_window_can_retry(
+    hass: HomeAssistant, pairing, network_down, monkeypatch, caplog
+):
+    release, _ = pairing
+    original, calls = cf.VolcastConfigFlow.async_set_unique_id, []
+
+    async def fails_once(self, *args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("registry busy")
+        return await original(self, *args, **kwargs)
+    result = await _to_pair(hass)
+    monkeypatch.setattr(cf.VolcastConfigFlow, "async_set_unique_id", fails_once)
+    release.set()
+    await hass.async_block_till_done()
+    await _grace_passes(hass)
+    assert "finishing without a window failed" in caplog.text and "registry busy" in caplog.text
+    assert hass.config_entries.async_entries(DOMAIN) == []
+    back = await hass.config_entries.flow.async_configure(result["flow_id"])
+    await hass.async_block_till_done()
+    assert back["type"] is FlowResultType.CREATE_ENTRY and len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
+async def test_closing_the_window_within_the_grace_cancels_the_timer(hass: HomeAssistant, pairing, network_down):
+    release, _ = pairing
+    result = await _to_pair(hass)
+    release.set()
+    await hass.async_block_till_done()
+    flow = hass.config_entries.flow._progress[result["flow_id"]]
+    assert flow._finish_timer is not None
+    hass.config_entries.flow.async_abort(result["flow_id"])
+    assert flow._finish_timer is None
+    await _grace_passes(hass)
+    assert hass.config_entries.async_entries(DOMAIN) == []
+
+
+async def test_failed_pairing_without_a_window_leaves_nothing(hass: HomeAssistant, pairing):
+    release, outcome = pairing
+    outcome["result"] = PollResult("expired")
+    await _to_pair(hass)
+    release.set()
+    await hass.async_block_till_done()
+    await _grace_passes(hass)
+    assert hass.config_entries.flow.async_progress() == [] and hass.config_entries.async_entries(DOMAIN) == []
 
 
 async def test_pairing_rejected_outcome_aborts(hass: HomeAssistant, pairing):
