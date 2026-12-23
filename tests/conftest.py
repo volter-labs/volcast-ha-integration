@@ -375,7 +375,10 @@ class _FakeSection:
         return self.schema(value)
 
 
-_make_module("homeassistant.data_entry_flow", {"section": _FakeSection})
+_make_module("homeassistant.data_entry_flow", {
+    "section": _FakeSection,
+    "UnknownFlow": type("UnknownFlow", (Exception,), {}),
+})
 
 # --- homeassistant.components.repairs (przepływ naprawy) ---
 class _FakeRepairsFlow:

@@ -23,6 +23,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_API_KEY
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HassJob, callback
+from homeassistant.data_entry_flow import UnknownFlow
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import instance_id, selector
@@ -374,8 +375,10 @@ class VolcastConfigFlow(ConfigFlow, domain=DOMAIN):
             return
         try:
             await self.hass.config_entries.flow.async_configure(flow_id=self.flow_id)
-        except Exception:  # noqa: BLE001 — kreator mógł zostać zamknięty
+        except UnknownFlow:
             _LOGGER.debug("Volcast pairing: flow already gone")
+        except Exception:  # noqa: BLE001 — zadanie w tle: błąd musi zostać w logu
+            _LOGGER.exception("Volcast pairing: finishing without a window failed")
 
     async def async_step_pair_finish(
         self, user_input: dict[str, Any] | None = None
@@ -385,6 +388,14 @@ class VolcastConfigFlow(ConfigFlow, domain=DOMAIN):
             # Okno wróciło, gdy wpis już się zakłada — drugi przebieg przeładowałby go w trakcie startu.
             return self.async_abort(reason="paired_existing")
         self._finishing = True
+        try:
+            return await self._async_pair_finish()
+        except BaseException:
+            # Nieudany przebieg nie blokuje następnego (inaczej okno pokazałoby „połączono” bez wpisu).
+            self._finishing = False
+            raise
+
+    async def _async_pair_finish(self) -> ConfigFlowResult:
         r = self._result
         if r is None or r.status != "confirmed" or r.backend is None or not r.api_key:
             return self.async_abort(reason=_ABORT_BY_STATUS.get(getattr(r, "status", ""), "pairing_failed"))

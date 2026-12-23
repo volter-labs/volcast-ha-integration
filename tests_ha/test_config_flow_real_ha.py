@@ -202,6 +202,29 @@ async def test_window_back_during_a_slow_finish_does_not_reload(hass: HomeAssist
     assert hass.config_entries.flow.async_progress() == []
 
 
+async def test_failed_finish_is_logged_and_the_window_can_retry(
+    hass: HomeAssistant, pairing, network_down, monkeypatch, caplog
+):
+    release, _ = pairing
+    original, calls = cf.VolcastConfigFlow.async_set_unique_id, []
+
+    async def fails_once(self, *args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("registry busy")
+        return await original(self, *args, **kwargs)
+    result = await _to_pair(hass)
+    monkeypatch.setattr(cf.VolcastConfigFlow, "async_set_unique_id", fails_once)
+    release.set()
+    await hass.async_block_till_done()
+    await _grace_passes(hass)
+    assert "finishing without a window failed" in caplog.text and "registry busy" in caplog.text
+    assert hass.config_entries.async_entries(DOMAIN) == []
+    back = await hass.config_entries.flow.async_configure(result["flow_id"])
+    await hass.async_block_till_done()
+    assert back["type"] is FlowResultType.CREATE_ENTRY and len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
 async def test_closing_the_window_within_the_grace_cancels_the_timer(hass: HomeAssistant, pairing, network_down):
     release, _ = pairing
     result = await _to_pair(hass)
