@@ -27,6 +27,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import instance_id, selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_call_later
 
 try:
     from homeassistant.data_entry_flow import section
@@ -181,6 +182,9 @@ PAIR_POLL_INTERVAL_S = 3.0
 # Chmura zamyka niepotwierdzoną sesję po 10 min (poll → 410). Lokalny termin to tylko
 # siatka bezpieczeństwa — z zapasem, żeby potwierdzenie z ostatnich sekund nie przepadło.
 PAIR_DEADLINE_S = 630.0
+# Po odpowiedzi chmury okno HA samo pobiera ostatni krok; gdy tego nie zrobi (telefon przełączony do aplikacji,
+# zerwane połączenie karty), po tym czasie kreator kończy się bez okna.
+PAIR_FINISH_GRACE_S = 5.0
 # Okno postępu i wyborów po potwierdzeniu (chmura liczy je od potwierdzenia).
 LIVE_WINDOW = timedelta(minutes=30)
 _ABORT_BY_STATUS = {"expired": "pairing_expired", "gone": "pairing_expired", "not_live": "pairing_expired", "disabled": "pairing_disabled",
@@ -233,6 +237,8 @@ class VolcastConfigFlow(ConfigFlow, domain=DOMAIN):
         self._pairing: PairingClient | None = None
         self._session = None
         self._pair_task: asyncio.Task | None = None
+        self._finish_timer: Callable[[], None] | None = None
+        self._finishing = False
         self._result: PollResult | None = None
 
     async def async_step_user(
@@ -353,11 +359,27 @@ class VolcastConfigFlow(ConfigFlow, domain=DOMAIN):
             await self.hass.config_entries.flow.async_configure(flow_id=self.flow_id)
         except Exception:  # noqa: BLE001 — kreator mógł zostać zamknięty
             _LOGGER.debug("Volcast pairing: flow already gone")
+            return
+        self._finish_timer = async_call_later(self.hass, PAIR_FINISH_GRACE_S, self._async_finish_without_window)
+
+    async def _async_finish_without_window(self, _now: datetime) -> None:
+        """Dokończ kreator, gdy okno HA nie pobrało ostatniego kroku.
+
+        Chmura wydaje klucz raz: bez tego sesja jest zużyta, konto wygląda na połączone, a wpis nie powstaje.
+        """
+        self._finish_timer = None
+        if self._finishing:
+            return
+        try:
+            await self.hass.config_entries.flow.async_configure(flow_id=self.flow_id)
+        except Exception:  # noqa: BLE001 — kreator mógł zostać zamknięty
+            _LOGGER.debug("Volcast pairing: flow already gone")
 
     async def async_step_pair_finish(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Create the account entry, or upgrade the existing one in place."""
+        self._finishing = True
         r = self._result
         if r is None or r.status != "confirmed" or r.backend is None or not r.api_key:
             return self.async_abort(reason=_ABORT_BY_STATUS.get(getattr(r, "status", ""), "pairing_failed"))
@@ -421,6 +443,9 @@ class VolcastConfigFlow(ConfigFlow, domain=DOMAIN):
     @callback
     def async_remove(self) -> None:
         """Kreator zamknięty albo zakończony — sesja bez odebranego klucza nie wisi 10 min."""
+        if self._finish_timer is not None:
+            self._finish_timer()
+            self._finish_timer = None
         if self._pair_task is not None and not self._pair_task.done():
             self._pair_task.cancel()
         issued = self._result is not None and self._result.status in _CREDENTIALS_ISSUED
