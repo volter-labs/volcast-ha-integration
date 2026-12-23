@@ -37,6 +37,7 @@ def _tracker(hass) -> VolcastProductionTracker:
     ("kWh", "energy", "Wh", 1.25, 1.25),       # encja przełączona na Wh, statystyka dalej w kWh
     ("Wh", "energy", None, 1250.0, 1.25),      # encja bez stanu
     (None, None, None, 1.25, 1.25),            # bez jednostki — jak dotąd kWh
+    (" Wh ", None, " Wh ", 1250.0, None),      # rekorder nie zna takiej jednostki i nie przelicza
     ("m³", "volume", "m³", 1.25, None),
 ])
 async def test_reconciler_reads_statistics_in_kwh(hass: HomeAssistant, unit, unit_class, state_unit, step, expected):
@@ -58,6 +59,20 @@ async def test_reconciler_reads_statistics_in_kwh(hass: HomeAssistant, unit, uni
     else:
         assert len(hours) == 12
         assert all(v == pytest.approx(expected) for v in hours.values())
+
+
+async def test_unit_changed_before_start_blocks_the_reconciler(hass: HomeAssistant, hass_storage):
+    now = dt_util.now()
+    today = now.strftime("%Y-%m-%d")
+    hass_storage["volcast_energy_baseline"] = {"version": 1, "minor_version": 1, "key": "volcast_energy_baseline", "data": {
+        "last": {"value": 5.0, "ts": now.timestamp(), "date": today, "hour": now.hour, "unit": "Wh"}}}
+    hass.states.async_set(ENERGY, "5000", {"unit_of_measurement": "kWh"})
+    tracker = _tracker(hass)
+    await tracker.async_start()
+    assert tracker.unit_changed_on(today)
+    assert not tracker.unit_changed_on((now + timedelta(days=1)).strftime("%Y-%m-%d"))
+    assert tracker._last_state["value"] == 5000
+    await tracker.async_stop()
 
 
 async def test_tracker_converts_real_state_events(hass: HomeAssistant):
