@@ -10,15 +10,17 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from functools import partial
 
 from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.components.recorder.statistics import get_metadata, statistics_during_period
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
 from .http_retry import http_with_retry
 from .production import VolcastProductionTracker
+from .units import ENERGY_UNIT, is_energy_unit, normalize_unit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +85,8 @@ class DailyReconciler:
         self._energy_entity = energy_entity
         self._api_key = api_key
         self._submit_url = submit_url
+        # Jednostki statystyki juz zgloszone w logu jako nieobslugiwane.
+        self._unit_warned: set[str] = set()
 
         # Diagnostyka ostatniego przebiegu (dla LastReconciliationSensor /
         # IntegrationHealthyBinarySensor). Aktualizowane na każdej
@@ -292,6 +296,23 @@ class DailyReconciler:
             error=result.last_error,
         )
 
+    async def _statistics_in_energy_unit(self) -> bool:
+        """Czy statystyka czujnika jest zapisana w jednostce energii albo bez jednostki."""
+        meta = await get_instance(self._hass).async_add_executor_job(
+            partial(get_metadata, self._hass, statistic_ids={self._energy_entity})
+        )
+        _, info = meta.get(self._energy_entity, (None, {}))
+        unit = normalize_unit(info.get("unit_of_measurement"), ENERGY_UNIT)
+        if is_energy_unit(unit):
+            return True
+        if unit not in self._unit_warned:
+            self._unit_warned.add(unit)
+            _LOGGER.warning(
+                "Statistics of %s are in unit %s, which cannot be converted to %s; they are ignored",
+                self._energy_entity, unit, ENERGY_UNIT,
+            )
+        return False
+
     async def _fetch_ha_statistics(self, target_date: date) -> dict[int, float]:
         """Zwróć {hour: kwh} dla target_date z HA recorder statystyk.
 
@@ -300,6 +321,9 @@ class DailyReconciler:
         są używane TYLKO jako prev_sum, nie trafiają do wyniku.
 
         Counter reset (delta < 0): clamping do 0.0 zamiast ujemnej energii.
+
+        Jednostka: rekorder przelicza statystyki energii na kWh (`units`), a wartosci bez jednostki
+        oddaje bez zmian (traktujemy je jak kWh). Statystyki innej wielkosci nie czytamy.
         """
         start = (
             datetime.combine(target_date, time.min, tzinfo=self._tz)
@@ -314,11 +338,13 @@ class DailyReconciler:
             end,
             {self._energy_entity},
             "hour",
-            None,
+            {"energy": ENERGY_UNIT},
             {"sum", "state"},
         )
         entries = raw.get(self._energy_entity, [])
         if not entries:
+            return {}
+        if not await self._statistics_in_energy_unit():
             return {}
 
         hourly = HourlyStats()
