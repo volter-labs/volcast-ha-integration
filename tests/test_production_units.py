@@ -373,6 +373,19 @@ async def test_second_unit_change_keeps_the_first_day_blocked(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_old_unit_change_does_not_widen_a_new_one(monkeypatch):
+    h = await _boot(monkeypatch)
+    await _hour(h, 8, 5000, 5000.5, "Wh")
+    await _hour(h, 9, 5000.6, 5000.9, "kWh")
+    h.at(7, 0, day_offset=10)
+    _send(h, ENERGY, 5001, "kWh")
+    h.at(8, 0, day_offset=10)
+    _send(h, ENERGY, 5.0, "MWh")
+    assert (await _reconcile(h, monkeypatch, 23))[0].success       # dzień między zmianami
+    assert (await _reconcile(h, monkeypatch, 24))[0].reason == "unit_changed"
+
+
+@pytest.mark.asyncio
 async def test_unit_changed_before_the_tracker_subscribed_is_seen_at_start(monkeypatch):
     """HA restarted in the evening with a new unit, the counter stays silent until morning."""
     store = _FakeStore()

@@ -402,7 +402,10 @@ class VolcastProductionTracker:
         """
         last = self._last_state or {}
         today = now.strftime("%Y-%m-%d")
-        since = (self._restarted or {}).get("since")
+        # Reconciler siega tylko do wczoraj, wiec starsza zmiana juz sie nie liczy.
+        previous = self._restarted or {}
+        recent = previous.get("date", "") >= (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        since = previous.get("since") if recent else None
         if "unit" in last:
             since = min(since or today, last.get("date", today))
         self._restarted = {"date": today, "hour": now.hour}
