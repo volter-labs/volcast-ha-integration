@@ -621,3 +621,27 @@ def test_parse_response_reads_today_yield_split_and_tolerates_absence():
     result = _parse_response(raw, FakeHass())
     assert result.actual_so_far_kwh == 1.9 and result.remaining_kwh == 8.1
     assert result.expected_total_kwh is None
+
+
+def test_parse_response_reads_measured_hours_of_today():
+    raw = _make_api_response(forecast=[])
+    assert _parse_response(raw, FakeHass()).actual_hourly is None
+    raw["attributes"]["actual_hourly"] = [
+        {"hour": 8, "kwh": 0.123}, {"hour": 9, "kwh": 0}, {"hour": 24, "kwh": 1}, {"hour": 10, "kwh": "x"},
+        {"hour": True, "kwh": 1}, {"hour": 11.5, "kwh": 1}, None, {"kwh": 1}, {"hour": 12, "kwh": 2.5, "extra": "y"}]
+    assert _parse_response(raw, FakeHass()).actual_hourly == [
+        {"hour": 8, "kwh": 0.123}, {"hour": 9, "kwh": 0.0}, {"hour": 12, "kwh": 2.5}]
+
+
+@pytest.mark.parametrize("value", [None, [], "x", {"hour": 8, "kwh": 1}, [{"hour": 99, "kwh": 1}]])
+def test_unusable_measured_hours_are_absent_not_empty(value):
+    raw = _make_api_response(forecast=[])
+    raw["attributes"]["actual_hourly"] = value
+    assert _parse_response(raw, FakeHass()).actual_hourly is None
+
+
+@pytest.mark.parametrize("value", ["x", ["x"], 1])
+def test_malformed_calibration_is_ignored(value):
+    raw = _make_api_response(forecast=[])
+    raw["attributes"]["calibration"] = value
+    assert _parse_response(raw, FakeHass()).calibration is None

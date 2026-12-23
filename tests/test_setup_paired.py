@@ -109,15 +109,44 @@ async def test_paired_submit_url_from_backend(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_forecast_only_entry_never_registers_card_or_panel(monkeypatch):
+@pytest.mark.parametrize("data", [None, PAIRED])
+async def test_entry_without_control_registers_only_the_forecast_card(monkeypatch, data):
+    """Wpis samej prognozy albo sparowany, którego złożenie sterowania zwróciło `None`."""
     import custom_components.volcast as integ
+    from custom_components.volcast.frontend import FORECAST_CARD
+    cards = []
+
+    async def register_card(hass, version, name):
+        cards.append(name)
+        return "card-url"
 
     async def boom(*_a, **_k):
-        raise AssertionError("the card must not be registered for a forecast-only entry")
-    monkeypatch.setattr(integ, "async_register_card", boom)
+        raise AssertionError("the panel must not be registered without control")
+    monkeypatch.setattr(integ, "async_setup_control", lambda hass, entry, *, report: _ret(None))
+    monkeypatch.setattr(integ, "async_register_card", register_card)
     monkeypatch.setattr(integ, "async_register_panel", boom)
-    hass, entry, ok = await run_setup(monkeypatch.setattr)
-    assert ok
+    hass, entry, ok = await run_setup(monkeypatch.setattr, **({"data": data} if data else {}))
+    assert ok and cards == [FORECAST_CARD]
+
+
+@pytest.mark.asyncio
+async def test_forecast_card_failure_leaves_the_plan_card_working(monkeypatch):
+    import custom_components.volcast as integ
+    from custom_components.volcast.frontend import FORECAST_CARD, PLAN_CARD
+    cards = []
+
+    async def setup_control(hass, entry, *, report):
+        return fake_runtime()
+
+    async def register_card(hass, version, name):
+        cards.append(name)
+        if name == FORECAST_CARD:
+            raise KeyError("frontend_extra_module_url")
+        return None
+    monkeypatch.setattr(integ, "async_setup_control", setup_control)
+    monkeypatch.setattr(integ, "async_register_card", register_card)
+    hass, entry, ok = await run_setup(monkeypatch.setattr, data=PAIRED)
+    assert ok and cards == [FORECAST_CARD, PLAN_CARD]
 
 
 @pytest.mark.asyncio
@@ -143,20 +172,6 @@ async def _ret(value):
 
 
 @pytest.mark.asyncio
-async def test_no_control_entry_never_registers_card_or_panel(monkeypatch):
-    """Sparowany wpis, którego złożenie sterowania i tak zwróciło `None`."""
-    import custom_components.volcast as integ
-
-    async def boom(*_a, **_k):
-        raise AssertionError("the card must not be registered without control")
-    monkeypatch.setattr(integ, "async_setup_control", lambda hass, entry, *, report: _ret(None))
-    monkeypatch.setattr(integ, "async_register_card", boom)
-    monkeypatch.setattr(integ, "async_register_panel", boom)
-    hass, entry, ok = await run_setup(monkeypatch.setattr, data=PAIRED)
-    assert ok
-
-
-@pytest.mark.asyncio
 async def test_paired_entry_registers_card_and_panel_with_the_plan_sensor_entity_id(monkeypatch):
     import custom_components.volcast as integ
     from .setup_harness import FakeEntityRegistry
@@ -166,7 +181,7 @@ async def test_paired_entry_registers_card_and_panel_with_the_plan_sensor_entity
 
     seen = {}
 
-    async def register_card(hass, version):
+    async def register_card(hass, version, name):
         seen["card_version"] = version
         return "card-url"
 
@@ -196,7 +211,7 @@ async def test_panel_not_registered_when_card_registration_fails(monkeypatch):
     async def setup_control(hass, entry, *, report):
         return fake_runtime()
 
-    async def register_card(hass, version):
+    async def register_card(hass, version, name):
         return None
 
     async def boom_panel(*_a, **_k):
@@ -217,7 +232,7 @@ async def test_panel_not_registered_when_plan_sensor_is_not_in_the_registry(monk
     async def setup_control(hass, entry, *, report):
         return fake_runtime()
 
-    async def register_card(hass, version):
+    async def register_card(hass, version, name):
         return "card-url"
 
     async def boom_panel(*_a, **_k):
@@ -242,7 +257,7 @@ async def test_unload_removes_the_panel_only_when_it_was_registered(monkeypatch)
     removed = []
     monkeypatch.setattr(integ, "async_setup_control", setup_control)
     monkeypatch.setattr(integ, "async_unload_control", unload_control)
-    monkeypatch.setattr(integ, "async_register_card", lambda hass, version: _ret("url"))
+    monkeypatch.setattr(integ, "async_register_card", lambda hass, version, name: _ret("url"))
     monkeypatch.setattr(integ, "async_register_panel", lambda hass, entity_id, version: _ret(True))
     monkeypatch.setattr(integ, "async_remove_panel", lambda hass: removed.append(True))
     reg = FakeEntityRegistry()
@@ -265,7 +280,7 @@ async def test_unload_skips_panel_removal_when_it_was_never_registered(monkeypat
     removed = []
     monkeypatch.setattr(integ, "async_setup_control", setup_control)
     monkeypatch.setattr(integ, "async_unload_control", unload_control)
-    monkeypatch.setattr(integ, "async_register_card", lambda hass, version: _ret(None))
+    monkeypatch.setattr(integ, "async_register_card", lambda hass, version, name: _ret(None))
     monkeypatch.setattr(integ, "async_remove_panel", lambda hass: removed.append(True))
     hass, entry, ok = await run_setup(monkeypatch.setattr, data=PAIRED)
     assert ok
@@ -681,6 +696,22 @@ def test_forecast_only_entry_still_fails_setup_on_first_refresh(monkeypatch):
         asyncio.run(_setup(monkeypatch, hass, _failing_coordinator(OSError("x"), calls),
                            data={"api_key": API_KEY}, options={}))
     assert calls == ["first_refresh"] and hass.config_entries.forwarded == []
+
+
+def test_forecast_card_is_registered_before_the_first_refresh(monkeypatch):
+    """Start HA bez internetu: wpis czeka na ponowienie, a karta dodana do dashboardu musi się już wczytać."""
+    import custom_components.volcast as integ
+
+    calls = []
+
+    async def register_card(_hass, _version, name):
+        calls.append(name)
+        return "url"
+    monkeypatch.setattr(integ, "async_register_card", register_card)
+    with pytest.raises(NotReady):
+        asyncio.run(_setup(monkeypatch, _control_hass(), _failing_coordinator(OSError("x"), calls),
+                           data={"api_key": API_KEY}, options={}))
+    assert calls == [integ.FORECAST_CARD, "first_refresh"]
 
 
 def test_paired_entry_with_working_forecast_uses_non_raising_refresh(monkeypatch):

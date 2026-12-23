@@ -250,8 +250,9 @@ OWNED = {"owned": True, "consent": True, "local_switch": True,
          "restore_keys": None, "taken_over": []}
 
 
-def make_entry(hass, *, options=None, entry_id="paired01") -> MockConfigEntry:
-    entry = MockConfigEntry(domain=DOMAIN, title="Volcast — Home", data=dict(PAIRED_DATA),
+def make_entry(hass, *, options=None, entry_id="paired01", paired=True) -> MockConfigEntry:
+    data = dict(PAIRED_DATA if paired else FORECAST_ONLY_DATA)
+    entry = MockConfigEntry(domain=DOMAIN, title="Volcast — Home", data=data,
                             options=dict(options or {}), entry_id=entry_id, unique_id="account_test")
     entry.add_to_hass(hass)
     return entry

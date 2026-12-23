@@ -124,12 +124,15 @@ class TestExistingAttributesRegression:
 
         data = make_sample_data(energy_today=13.42)
         data.actual_so_far_kwh, data.remaining_kwh, data.expected_total_kwh = 1.9, 8.1, 10.0
+        data.actual_hourly = [{"hour": 8, "kwh": 1.9}]
         sensor = _make_sensor(VolcastEnergyTodaySensor, data)
         attrs = sensor.extra_state_attributes
 
         assert attrs["actual_so_far_kwh"] == 1.9
         assert attrs["remaining_kwh"] == 8.1
         assert attrs["expected_total_kwh"] == 10.0
+        assert attrs["actual_hourly"] == [{"hour": 8, "kwh": 1.9}]
+        assert "actual_hourly" in sensor._unrecorded_attributes
         assert sensor.native_value == 13.42
 
     @patch("custom_components.volcast.sensor.datetime")
@@ -139,7 +142,7 @@ class TestExistingAttributesRegression:
 
         attrs = _make_sensor(VolcastEnergyTodaySensor, make_sample_data()).extra_state_attributes
 
-        assert not {"actual_so_far_kwh", "remaining_kwh", "expected_total_kwh"} & set(attrs)
+        assert not {"actual_so_far_kwh", "remaining_kwh", "expected_total_kwh", "actual_hourly"} & set(attrs)
 
     @patch("custom_components.volcast.sensor.datetime")
     def test_energy_today_native_value_unchanged(self, mock_dt):

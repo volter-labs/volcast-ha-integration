@@ -200,6 +200,8 @@ class VolcastData:
     calibration: dict[str, Any] | None = None
     # Dzisiejszy uzysk i reszta dnia (doba konta po stronie serwera); brak → None
     actual_so_far_kwh: float | None = None
+    # Zmierzone godziny dzisiejszej doby `{"hour", "kwh"}` — słupki karty prognozy
+    actual_hourly: list[dict[str, Any]] | None = None
     remaining_kwh: float | None = None
     expected_total_kwh: float | None = None
     # Atrybucja źródła danych: tekst z API (pole top-level) bez zmian, a bez niego domyślna
@@ -472,8 +474,9 @@ def _parse_response(raw: dict[str, Any], hass: HomeAssistant) -> VolcastData:
         production_source_detail=attrs.get("production_source_detail"),
         attribution=_attribution(raw.get("attribution")),
         # kubełki mogą mieć samples: null — przekazujemy bez ingerencji
-        calibration=attrs.get("calibration"),
+        calibration=cal if isinstance(cal := attrs.get("calibration"), dict) else None,
         actual_so_far_kwh=_kwh(attrs.get("actual_so_far_kwh")),
+        actual_hourly=_actual_hourly(attrs.get("actual_hourly")),
         remaining_kwh=_kwh(attrs.get("remaining_kwh")),
         expected_total_kwh=_kwh(attrs.get("expected_total_kwh")),
     )
@@ -484,6 +487,20 @@ def _kwh(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
         return None
     return float(value)
+
+
+def _actual_hourly(value: Any) -> list[dict[str, Any]] | None:
+    """Zmierzone godziny z odpowiedzi API; wadliwe pozycje pomijamy, a pusty wynik to brak danych (None)."""
+    if not isinstance(value, list):
+        return None
+    hours = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        hour, kwh = item.get("hour"), _kwh(item.get("kwh"))
+        if type(hour) is int and 0 <= hour <= 23 and kwh is not None:
+            hours.append({"hour": hour, "kwh": kwh})
+    return hours or None
 
 
 def _attribution(value: Any) -> str:

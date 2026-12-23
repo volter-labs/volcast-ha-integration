@@ -50,7 +50,7 @@ from .control.runtime import (RELOAD_FREE_KEYS, ControlRuntime, no_inverter_inte
                               control_identity_changed, freeze_control)
 from .coordinator import VolcastCoordinator
 from .discovery_runner import DiscoveryRunner
-from .frontend import async_register_card, async_register_panel, async_remove_panel
+from .frontend import FORECAST_CARD, PLAN_CARD, async_register_card, async_register_panel, async_remove_panel
 from .key_format import account_unique_id, is_legacy_unique_id
 from .production import VolcastProductionTracker
 from .reconciler import DailyReconciler
@@ -242,6 +242,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _migrate_unique_id(hass, entry)
 
+    # Przed pierwszym odświeżeniem: przy starcie HA bez internetu wpis czeka na ponowienie, a karta już dodana
+    # do dashboardu ma pokazać brak prognozy, nie błąd „nieznany element". Karta nigdy nie psuje setupu.
+    try:
+        await async_register_card(hass, await async_integration_version(hass), FORECAST_CARD)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Volcast forecast card could not be registered (%s)", type(err).__name__)
+
     api_key = entry.data[CONF_API_KEY]
     api_url = entry.data.get(CONF_API_URL, DEFAULT_API_URL)
     update_interval = entry.options.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
@@ -358,7 +365,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Karta i panel to dodatek: błąd tutaj (platformy już załadowane, wykonawca działa)
         # nie może wywrócić setupu — HA nie rozładowałby wtedy tego, co już wstało.
         try:
-            await _async_register_frontend(hass, entry)
+            await _async_register_plan_frontend(hass, entry)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Volcast plan card or panel could not be registered (%s)", type(err).__name__)
 
@@ -369,9 +376,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def _async_register_frontend(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def _async_register_plan_frontend(hass: HomeAssistant, entry: ConfigEntry) -> None:
     version = await async_integration_version(hass)
-    if await async_register_card(hass, version) is None:
+    if await async_register_card(hass, version, PLAN_CARD) is None:
         return
     plan_entity = er.async_get(hass).async_get_entity_id(
         "sensor", DOMAIN, f"{entry.entry_id}_control_plan")
