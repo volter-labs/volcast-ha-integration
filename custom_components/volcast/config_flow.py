@@ -22,7 +22,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_API_KEY
 from homeassistant.const import __version__ as HA_VERSION
-from homeassistant.core import callback
+from homeassistant.core import HassJob, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import instance_id, selector
@@ -360,7 +360,9 @@ class VolcastConfigFlow(ConfigFlow, domain=DOMAIN):
         except Exception:  # noqa: BLE001 — kreator mógł zostać zamknięty
             _LOGGER.debug("Volcast pairing: flow already gone")
             return
-        self._finish_timer = async_call_later(self.hass, PAIR_FINISH_GRACE_S, self._async_finish_without_window)
+        self._finish_timer = async_call_later(
+            self.hass, PAIR_FINISH_GRACE_S,
+            HassJob(self._async_finish_without_window, "volcast pairing finish", cancel_on_shutdown=True))
 
     async def _async_finish_without_window(self, _now: datetime) -> None:
         """Dokończ kreator, gdy okno HA nie pobrało ostatniego kroku.
@@ -379,6 +381,9 @@ class VolcastConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Create the account entry, or upgrade the existing one in place."""
+        if self._finishing:
+            # Okno wróciło, gdy wpis już się zakłada — drugi przebieg przeładowałby go w trakcie startu.
+            return self.async_abort(reason="paired_existing")
         self._finishing = True
         r = self._result
         if r is None or r.status != "confirmed" or r.backend is None or not r.api_key:

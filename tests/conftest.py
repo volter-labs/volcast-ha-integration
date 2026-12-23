@@ -60,6 +60,7 @@ class _SupportsResponse(str, __import__("enum").Enum):
 _make_module("homeassistant")
 _make_module("homeassistant.core", {
     "SupportsResponse": _SupportsResponse,
+    "HassJob": lambda target, *args, **kwargs: target,
     "HomeAssistant": _FakeHomeAssistant,
     "Event": _FakeEvent,
     "callback": _fake_callback,
